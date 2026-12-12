@@ -34,32 +34,378 @@ async function pollStatus() {
 async function pollDownloads() {
     try {
         await replaceWith("download-list", "/client/downloads");
+        await deliverFiles();
     } catch {}
     if (document.getElementById("download-list").dataset.active !== "false") {
         setTimeout(pollDownloads, 1000);
     }
 }
 
-async function download(button) {
-    const response = await fetch("/client/download", {
-        method: "POST",
-        body: new URLSearchParams({ url: button.dataset.url }),
-    });
-    if (response.ok) button.innerHTML = document.getElementById("check-icon").innerHTML;
+// SEARCH RESULTS
+
+// Songs the user ticked or unticked, kept when the results are refreshed
+const choices = new Map();
+
+async function loadResults(query) {
+    await replaceWith("search-list", "/client/search?" + new URLSearchParams({ q: query }));
+    for (const box of document.querySelectorAll("input[name=url]")) {
+        if (choices.has(box.value)) box.checked = choices.get(box.value);
+    }
+    updateGroups();
+    if (document.getElementById("search-list").dataset.active === "true") {
+        setTimeout(() => loadResults(query), 1000);
+    }
 }
 
-async function openSettings() {
-    await replaceWith("settings-content", "/client/settings");
-    settings_modal.showModal();
+function selectSong(box) {
+    choices.set(box.value, box.checked);
+    updateGroups();
 }
 
-async function saveSettings(event) {
-    event.preventDefault();
-    await replaceWith("settings-content", "/client/settings", {
+function selectGroup(box) {
+    for (const song of box.closest(".card").querySelectorAll("input[name=url]")) {
+        song.checked = box.checked;
+        choices.set(song.value, box.checked);
+    }
+    updateGroups();
+}
+
+function updateGroups() {
+    for (const group of document.querySelectorAll("[data-group]")) {
+        const songs = [...group.closest(".card").querySelectorAll("input[name=url]")];
+        group.checked = songs.every((song) => song.checked);
+        group.indeterminate = !group.checked && songs.some((song) => song.checked);
+    }
+    document.getElementById("selected-count").textContent = selectedSongs().size;
+}
+
+function selectedSongs() {
+    const songs = new Map();
+    for (const box of document.querySelectorAll("input[name=url]:checked")) songs.set(box.value, box.dataset.link);
+    return songs;
+}
+
+// DOWNLOAD OPTIONS
+
+const store = {
+    get: (key, fallback) => JSON.parse(localStorage.getItem("spotdl:" + key)) ?? fallback,
+    set: (key, value) => localStorage.setItem("spotdl:" + key, JSON.stringify(value)),
+};
+
+// The folder chosen with the browser, it can't be sent to the server
+let pickedFolder = null;
+
+async function loadOptions() {
+    await replaceWith("download-options", "/client/options");
+    if (!window.showDirectoryPicker) document.querySelector("[data-mode=picker]").remove();
+    writeOptions(store.get("last", {}));
+    // Other devices can only download with the browser
+    const modes = document.querySelectorAll("input[name=mode]");
+    if (modes.length === 1) modes[0].checked = true;
+    pickedFolder = window.showDirectoryPicker ? await folderStore("readonly", (s) => s.get("last")) : null;
+    if (pickedFolder) document.getElementById("picker-name").textContent = pickedFolder.name;
+    refreshPresets();
+    showDestination();
+    showOptionSection("destination");
+    document.getElementById("download-options").addEventListener("change", saveOptions);
+}
+
+// Changed options are kept for the next download, secrets are not
+function saveOptions() {
+    store.set("last", withoutSecrets(readOptions()));
+}
+
+// The options show one section at a time, picked in the side menu
+function showOptionSection(name) {
+    for (const section of document.querySelectorAll("[data-section]")) section.hidden = section.dataset.section !== name;
+    for (const link of document.querySelectorAll("[data-section-link]"))
+        link.classList.toggle("menu-active", link.dataset.sectionLink === name);
+}
+
+function optionFields() {
+    return document.querySelectorAll("#download-options [data-kind]");
+}
+
+function readOptions() {
+    const settings = {};
+    for (const field of optionFields()) {
+        const kind = field.dataset.kind;
+        if (kind === "list") {
+            settings[field.name] ??= [];
+            if (field.checked) settings[field.name].push(field.value);
+        } else if (kind === "bool") {
+            const flag = JSON.parse(field.dataset.const);
+            settings[field.name] = field.checked ? flag : !flag;
+        } else if (kind === "csv") {
+            const items = field.value.split(",").map((item) => item.trim()).filter(Boolean);
+            settings[field.name] = items.length ? items : null;
+        } else if (kind === "int") {
+            settings[field.name] = field.value === "" ? null : Number(field.value);
+        } else {
+            settings[field.name] = field.value === "" ? null : field.value;
+        }
+    }
+    const mode = document.querySelector("input[name=mode]:checked")?.value ?? null;
+    const destination = { mode, subfolder: document.getElementById("subfolder").checked };
+    if (mode === "folder") destination.path = document.getElementById("folder-path").value;
+    return { settings, destination };
+}
+
+function writeOptions({ settings = {}, destination = {} }) {
+    for (const field of optionFields()) {
+        if (!(field.name in settings)) continue;
+        const value = settings[field.name];
+        const kind = field.dataset.kind;
+        if (kind === "list") field.checked = (value ?? []).includes(field.value);
+        else if (kind === "bool") field.checked = value === JSON.parse(field.dataset.const);
+        else if (kind === "csv") field.value = (value ?? []).join(", ");
+        else field.value = value ?? "";
+    }
+    for (const mode of document.querySelectorAll("input[name=mode]")) mode.checked = mode.value === destination.mode;
+    document.getElementById("subfolder").checked = !!destination.subfolder;
+    const path = document.getElementById("folder-path");
+    if (path && destination.path) path.value = destination.path;
+}
+
+function showDestination() {
+    const mode = document.querySelector("input[name=mode]:checked")?.value;
+    document.getElementById("picker-box").hidden = mode !== "picker";
+    const folderBox = document.getElementById("folder-box");
+    if (folderBox) {
+        folderBox.hidden = mode !== "folder";
+        if (mode === "folder") browseFolder(document.getElementById("folder-path").value);
+    }
+}
+
+function refreshPresets() {
+    const select = document.getElementById("preset-select");
+    select.replaceChildren(new Option("Presets", ""));
+    for (const name of Object.keys(store.get("presets", {}))) select.add(new Option(name, name));
+}
+
+// Secrets typed in the options are sent with the download, never kept in the browser
+function withoutSecrets({ settings, destination }) {
+    const kept = { ...settings };
+    for (const field of document.querySelectorAll("#download-options [data-secret]")) delete kept[field.name];
+    return { settings: kept, destination };
+}
+
+function savePreset() {
+    const name = prompt("Preset name");
+    if (!name) return;
+    const presets = store.get("presets", {});
+    presets[name] = withoutSecrets(readOptions());
+    store.set("presets", presets);
+    refreshPresets();
+    document.getElementById("preset-select").value = name;
+}
+
+function loadPreset(name) {
+    const preset = store.get("presets", {})[name];
+    if (preset) {
+        writeOptions(preset);
+        showDestination();
+    }
+}
+
+function deletePreset() {
+    const select = document.getElementById("preset-select");
+    const presets = store.get("presets", {});
+    if (!select.value || !confirm(`Delete the preset "${select.value}"?`)) return;
+    delete presets[select.value];
+    store.set("presets", presets);
+    refreshPresets();
+}
+
+async function resetOptions() {
+    localStorage.removeItem("spotdl:last");
+    await loadOptions();
+}
+
+// SAVE TO A FOLDER
+
+async function browseFolder(path) {
+    const response = await fetch("/client/folders?" + new URLSearchParams({ path }));
+    if (!response.ok) return;
+    const folder = await response.json();
+    document.getElementById("folder-path").value = folder.path;
+    saveOptions();
+    const list = document.getElementById("folder-list");
+    const button = (label, target) => {
+        const element = document.createElement("button");
+        element.type = "button";
+        element.className = "btn btn-xs";
+        element.textContent = label;
+        element.onclick = () => browseFolder(target);
+        return element;
+    };
+    list.replaceChildren(
+        ...folder.drives.map((drive) => button(drive, drive)),
+        ...(folder.parent ? [button("..", folder.parent)] : []),
+        ...folder.folders.map((name) => button(name, folder.path.replace(/[\\/]$/, "") + "/" + name)),
+    );
+}
+
+// The computer's own folder window, opened by the server on the same computer
+async function pickServerFolder() {
+    const response = await fetch("/client/folders/pick", {
         method: "POST",
-        body: new FormData(event.target),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: document.getElementById("folder-path").value }),
     });
-    setTimeout(() => (document.getElementById("settings-status").innerHTML = ""), 3000);
+    const answer = await response.json();
+    if (!response.ok) alert(answer.detail);
+    else if (answer.path) browseFolder(answer.path);
+}
+
+async function createFolder() {
+    const name = document.getElementById("new-folder");
+    const response = await fetch("/client/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: document.getElementById("folder-path").value, name: name.value }),
+    });
+    if (response.ok) {
+        name.value = "";
+        browseFolder((await response.json()).path);
+    } else {
+        alert((await response.json()).detail);
+    }
+}
+
+async function pickFolder() {
+    try {
+        pickedFolder = await showDirectoryPicker({ mode: "readwrite" });
+        document.getElementById("picker-name").textContent = pickedFolder.name;
+    } catch {}
+}
+
+// Folders chosen with the browser are kept in IndexedDB, the downloads page saves the files there
+function folderStore(mode, action) {
+    return new Promise((resolve, reject) => {
+        const open = indexedDB.open("spotdl", 1);
+        open.onupgradeneeded = () => open.result.createObjectStore("folders");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+            const request = action(open.result.transaction("folders", mode).objectStore("folders"));
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        };
+    });
+}
+
+// CONFIRM AND START
+
+function downloadRequest() {
+    const songs = selectedSongs();
+    const { settings, destination } = readOptions();
+    if (songs.size === 1 && !destination.mode) destination.mode = "browser";
+    return { links: [...new Set(songs.values())], urls: [...songs.keys()], settings, destination };
+}
+
+function confirmDownload() {
+    const request = downloadRequest();
+    const { settings, destination } = request;
+    const count = request.urls.length;
+    const titles = [...document.querySelectorAll("[data-group]")]
+        .filter((group) => group.checked || group.indeterminate)
+        .map((group) => group.closest("label").querySelector(".card-title").textContent);
+    const subfolder = destination.subfolder ? " / (playlist or album name)" : "";
+    const where = {
+        browser: count > 1 ? "A .zip in your browser's download folder" : "Your browser's download folder",
+        picker: pickedFolder ? pickedFolder.name + subfolder : null,
+        folder: destination.path ? destination.path + subfolder : null,
+    }[destination.mode];
+    const error =
+        (!count && "Choose the songs to download.") ||
+        (!destination.mode && "Choose where to save the songs in the options.") ||
+        (!where && "Choose a folder in the options.") ||
+        "";
+
+    const summary = document.getElementById("confirm-summary");
+    summary.replaceChildren(
+        ...[
+            ["Songs", count],
+            ["From", titles.join(", ")],
+            ["Format", `${settings.format} (${settings.bitrate})`],
+            ["Audio providers", settings.audio_providers.join(", ")],
+            ["Lyrics providers", settings.lyrics_providers.join(", ")],
+            ["Save to", where ?? "-"],
+        ].map(([label, value]) => {
+            const item = document.createElement("li");
+            item.innerHTML = "<b></b> ";
+            item.firstChild.textContent = label + ":";
+            item.append(String(value));
+            return item;
+        }),
+    );
+    document.getElementById("confirm-error").textContent = error;
+    document.getElementById("confirm-button").disabled = !!error;
+    confirm_modal.showModal();
+}
+
+async function startDownload() {
+    const request = downloadRequest();
+    const cookies = document.getElementById("cookies-file").files[0];
+    if (cookies) request.cookies = await cookies.text();
+    const response = await fetch("/client/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+        document.getElementById("confirm-error").textContent = (await response.json()).detail;
+        return;
+    }
+    const job = await response.json();
+    store.set("last", withoutSecrets(request));
+    if (request.destination.mode === "picker") {
+        await folderStore("readwrite", (s) => s.put(pickedFolder, job));
+        await folderStore("readwrite", (s) => s.put(pickedFolder, "last"));
+    }
+    window.location = "/downloads";
+}
+
+// DELIVER FINISHED FILES
+
+async function deliverFiles() {
+    for (const job of document.querySelectorAll("[data-job]")) {
+        if (job.dataset.mode === "picker") await saveToPicked(job, false);
+        const fetched = "fetched:" + job.dataset.job;
+        if (job.dataset.mode === "browser" && job.dataset.done === "true" && !sessionStorage.getItem(fetched)) {
+            sessionStorage.setItem(fetched, "1");
+            job.querySelector("[data-fetch]")?.click();
+        }
+    }
+}
+
+// Writing to the folder needs the user's permission, asked again after a reload
+async function saveToPicked(job, clicked) {
+    const folder = await folderStore("readonly", (s) => s.get(job.dataset.job));
+    const button = job.querySelector("[data-save]");
+    if (!folder || !button) return;
+    let permission = await folder.queryPermission({ mode: "readwrite" });
+    if (permission !== "granted" && clicked) permission = await folder.requestPermission({ mode: "readwrite" });
+    button.hidden = permission === "granted";
+    if (permission !== "granted") return;
+
+    let target = folder;
+    if (job.dataset.subfolder === "true") target = await folder.getDirectoryHandle(job.dataset.dir, { create: true });
+    for (const file of job.querySelectorAll("[data-file]")) {
+        const saved = `saved:${job.dataset.job}:${file.dataset.file}`;
+        if (sessionStorage.getItem(saved)) continue;
+        sessionStorage.setItem(saved, "1");
+        try {
+            const parts = file.dataset.file.split("/");
+            let directory = target;
+            for (const part of parts.slice(0, -1)) directory = await directory.getDirectoryHandle(part, { create: true });
+            const handle = await directory.getFileHandle(parts.at(-1), { create: true });
+            const response = await fetch(file.href);
+            await response.body.pipeTo(await handle.createWritable());
+        } catch {
+            sessionStorage.removeItem(saved);
+        }
+    }
 }
 
 window.addEventListener("DOMContentLoaded", () => {

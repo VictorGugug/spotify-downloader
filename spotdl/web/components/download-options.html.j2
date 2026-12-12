@@ -1,0 +1,131 @@
+{% from "icons.html.j2" import icon %}
+{# One option per row: its name and description, the control on the right #}
+{% macro row(flag, description) %}
+<div class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-box border border-base-content/10 p-4">
+    <div class="flex-1 min-w-48">
+        <div class="font-semibold"><code>{{ flag }}</code></div>
+        {% if description %}<p class="text-sm opacity-70">{{ description }}</p>{% endif %}
+    </div>
+    {{ caller() }}
+</div>
+{% endmacro %}
+<form id="download-options" class="modal-box max-w-5xl h-[calc(100vh-5em)] p-0 flex flex-col sm:flex-row"
+    onsubmit="event.preventDefault(); options_modal.close()">
+    <nav class="sm:w-56 shrink-0 bg-base-200 p-3 overflow-y-auto max-sm:max-h-40">
+        <h3 class="font-bold text-lg px-3 py-2">Download options</h3>
+        <ul class="menu w-full p-0">
+            <li><a data-section-link="destination" onclick="showOptionSection('destination')">Save to</a></li>
+            {% for title, fields in sections %}
+            <li><a data-section-link="{{ loop.index }}" onclick="showOptionSection('{{ loop.index }}')">{{ title }}</a></li>
+            {% endfor %}
+            <li><a data-section-link="cookies" onclick="showOptionSection('cookies')">Cookies</a></li>
+        </ul>
+    </nav>
+
+    <div class="flex-1 flex flex-col min-h-0">
+        <div class="flex flex-wrap items-center gap-2 p-4 border-b border-base-content/10">
+            <select id="preset-select" class="select select-sm w-48" onchange="loadPreset(this.value)"></select>
+            <button type="button" class="btn btn-sm" onclick="savePreset()">Save as preset</button>
+            <button type="button" class="btn btn-sm" onclick="deletePreset()">Delete preset</button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="resetOptions()">Restore defaults</button>
+            <button type="button" class="btn btn-sm btn-circle btn-ghost ml-auto"
+                onclick="options_modal.close()">✕</button>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-6 [scrollbar-gutter:stable]">
+            <section data-section="destination" class="space-y-2">
+                <h2 class="text-2xl font-bold mb-4">Save to</h2>
+                <label class="label cursor-pointer justify-start gap-2">
+                    <input type="radio" class="radio radio-sm" name="mode" value="browser" onchange="showDestination()" />
+                    Download with the browser (one song as a file, several as a .zip)
+                </label>
+                <label class="label cursor-pointer justify-start gap-2" data-mode="picker">
+                    <input type="radio" class="radio radio-sm" name="mode" value="picker" onchange="showDestination()" />
+                    Choose a folder with the browser
+                </label>
+                {% if local %}
+                <label class="label cursor-pointer justify-start gap-2">
+                    <input type="radio" class="radio radio-sm" name="mode" value="folder" onchange="showDestination()" />
+                    Folder on this computer
+                </label>
+                {% endif %}
+
+                <div id="picker-box" class="flex items-center gap-2" hidden>
+                    <button type="button" class="btn btn-sm" onclick="pickFolder()">Choose folder</button>
+                    <span id="picker-name" class="opacity-70">No folder chosen</span>
+                </div>
+
+                {% if local %}
+                <div id="folder-box" class="space-y-2" hidden>
+                    <div class="flex gap-2">
+                        <input id="folder-path" class="input input-sm input-bordered flex-1"
+                            placeholder="Folder" onchange="browseFolder(this.value)" />
+                        <button type="button" class="btn btn-sm btn-primary" onclick="pickServerFolder()">Choose folder</button>
+                    </div>
+                    <div id="folder-list" class="flex flex-wrap gap-1 max-h-40 overflow-y-auto"></div>
+                    <div class="flex gap-2">
+                        <input id="new-folder" class="input input-sm input-bordered flex-1"
+                            placeholder="New folder name" />
+                        <button type="button" class="btn btn-sm" onclick="createFolder()">Create folder</button>
+                    </div>
+                </div>
+                {% endif %}
+
+                <label class="label cursor-pointer justify-start gap-2">
+                    <input id="subfolder" type="checkbox" class="checkbox checkbox-sm" />
+                    Put the songs in a folder named after the playlist or album
+                </label>
+            </section>
+
+            {% for title, fields in sections %}
+            <section data-section="{{ loop.index }}" class="space-y-2" hidden>
+                <h2 class="text-2xl font-bold mb-4">{{ title }}</h2>
+                {% for field in fields %}
+                {% call row(field.flag, field.help) %}
+                {% if field.kind == "bool" %}
+                <input type="checkbox" class="toggle" name="{{ field.key }}" data-kind="bool" aria-label="{{ field.flag }}"
+                    data-const="{{ field.const|tojson }}" {{ "checked" if field.default == field.const }} />
+                {% elif field.kind == "list" %}
+                <div class="flex flex-wrap gap-3 w-full">
+                    {% for choice in field.choices %}
+                    <label class="label cursor-pointer gap-1">
+                        <input type="checkbox" class="checkbox checkbox-sm" name="{{ field.key }}" data-kind="list"
+                            value="{{ choice }}" {{ "checked" if choice in (field.default or []) }} />
+                        {{ choice }}
+                    </label>
+                    {% endfor %}
+                </div>
+                {% elif field.kind == "choice" %}
+                <select class="select select-sm w-48" name="{{ field.key }}" data-kind="choice" aria-label="{{ field.flag }}">
+                    {% if field.default is none %}<option value="">(not set)</option>{% endif %}
+                    {% for choice in field.choices %}
+                    <option value="{{ choice }}" {{ "selected" if choice == field.default }}>{{ choice }}</option>
+                    {% endfor %}
+                </select>
+                {% elif field.kind == "int" %}
+                <input type="number" min="1" class="input input-sm input-bordered w-28" name="{{ field.key }}"
+                    data-kind="int" aria-label="{{ field.flag }}" value="{{ field.default if field.default is not none }}" />
+                {% else %}
+                <input type="{{ 'password' if field.secret else 'text' }}" class="input input-sm input-bordered w-full sm:w-72"
+                    name="{{ field.key }}" {{ 'data-secret autocomplete=off' if field.secret }}
+                    data-kind="{{ field.kind }}" aria-label="{{ field.flag }}"
+                    value="{{ (field.default or [])|join(', ') if field.kind == 'csv' else (field.default or '') }}" />
+                {% endif %}
+                {% endcall %}
+                {% endfor %}
+            </section>
+            {% endfor %}
+
+            <section data-section="cookies" class="space-y-2" hidden>
+                <h2 class="text-2xl font-bold mb-4">Cookies</h2>
+                {% call row("--cookie-file", "Path to cookies file.") %}
+                <input id="cookies-file" type="file" accept=".txt" class="file-input file-input-sm w-full sm:w-72" />
+                {% endcall %}
+            </section>
+        </div>
+
+        <div class="p-4 border-t border-base-content/10 flex justify-end">
+            <button class="btn btn-primary">Done</button>
+        </div>
+    </div>
+</form>

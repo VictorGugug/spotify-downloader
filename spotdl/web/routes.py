@@ -4,24 +4,20 @@ Module which contains the web UI pages and the API.
 
 import argparse
 import asyncio
+import os
 import re
+import string
+import subprocess
+import sys
+import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from flask import (
-    Blueprint,
-    abort,
-    g,
-    jsonify,
-    redirect,
-    render_template,
-    request,
-    send_file,
-)
+from flask import Blueprint, abort, g, jsonify, render_template, request, send_file
 
 from spotdl._version import __version__
-from spotdl.download.downloader import AUDIO_PROVIDERS, LYRICS_PROVIDERS
 from spotdl.types.album import Album
 from spotdl.types.artist import Artist
 from spotdl.types.playlist import Playlist
@@ -38,6 +34,7 @@ from spotdl.utils.web import (
     run_with_timeout,
     validate_search_term,
 )
+from spotdl.web.options import job_settings, option_sections
 
 __all__ = ["router"]
 
@@ -197,14 +194,11 @@ def search():
     Show the search page, the results are loaded by `/client/search`.
     """
 
-    search_term = request.args.get("q", "").strip()
-    if validate_search_term(search_term) and from_this_site():
-        current_client().enqueue(search_term.split())
-        return redirect("/downloads")
-
     current_client()
 
-    return render_template("search.html.j2", search_term=search_term)
+    return render_template(
+        "search.html.j2", search_term=request.args.get("q", "").strip()
+    )
 
 
 @router.get("/downloads")
@@ -221,87 +215,249 @@ def downloads():
 # WEB UI ACTIONS
 
 
+def is_local() -> bool:
+    """
+    Whether the browser runs on the same computer as the server, the only
+    case where it can choose folders on it. The page's address must be local
+    too, so a website whose name points to 127.0.0.1 (DNS rebinding) or a
+    request passed on by a proxy doesn't count.
+    """
+
+    return (
+        request.remote_addr in ("127.0.0.1", "::1")
+        and request.host.rsplit(":", 1)[0] in ("localhost", "127.0.0.1", "[::1]")
+        and "X-Forwarded-For" not in request.headers
+        and "Forwarded" not in request.headers
+    )
+
+
 @router.get("/client/status")
 def client_status():
     """
-    Get the number of songs in the client's queue.
+    Get the number of songs in the client's downloads.
     """
 
-    return str(len(current_client().songs))
+    return str(sum(len(job.songs) for job in current_client().jobs.values()))
 
 
 @router.get("/client/search")
 def client_search():
     """
-    Search for songs.
+    Find the songs of the searched links, or search Spotify for the text.
+    Nothing is downloaded yet.
     """
+
+    search_term = request.args.get("q", "").strip()
+    client = current_client()
+    if validate_search_term(search_term):
+        links = list(dict.fromkeys(search_term.split()))
+        client.resolve(links)
+        groups = [
+            {"link": link, "selected": True, **client.results[link]}
+            for link in links
+            if link in client.results
+        ]
+
+        return render_template(
+            "search-list.html.j2",
+            groups=groups,
+            active=any(group["status"] == "Resolving" for group in groups),
+        )
 
     try:
-        songs = run_with_timeout(
-            search_songs, request.args.get("q", ""), timeout=SEARCH_TIMEOUT
-        )
+        songs = run_with_timeout(search_songs, search_term, timeout=SEARCH_TIMEOUT)
     except Exception as exception:  # pylint: disable=broad-exception-caught
         app_state.logger.error("Search failed: %s", exception)
-        return render_template("search-list.html.j2", songs=[], error=exception)
+        return render_template(
+            "search-list.html.j2", groups=[], error=exception, active=False
+        )
 
-    return render_template("search-list.html.j2", songs=songs)
+    group = {"title": "Results", "status": "Ready", "songs": songs, "selected": False}
+
+    return render_template(
+        "search-list.html.j2", groups=[group] if songs else [], active=False
+    )
 
 
-@router.post("/client/download")
-def client_download():
+@router.get("/client/options")
+def client_options():
     """
-    Add a song to the client's queue.
+    Show the options of a download, with the server's settings as defaults.
     """
 
-    current_client().enqueue([request.form.get("url", "")])
+    return render_template(
+        "download-options.html.j2",
+        sections=option_sections(),
+        local=is_local(),
+    )
 
-    return "", 204
+
+@router.post("/client/jobs")
+def client_jobs():
+    """
+    Start a download (JSON body with `links`, `urls`, `settings` and `destination`).
+    """
+
+    data = request.get_json()
+    if not isinstance(data, dict) or not isinstance(data.get("destination"), dict):
+        return jsonify(detail="Invalid download"), 400
+
+    if data["destination"].get("mode") == "folder" and not is_local():
+        return jsonify(detail="Folders can only be chosen on this computer"), 403
+
+    try:
+        job = current_client().start_job(
+            list(data.get("links") or []),
+            list(data.get("urls") or []),
+            job_settings(data.get("settings") or {}),
+            data["destination"],
+            data.get("cookies"),
+        )
+    except ValueError as exception:
+        return jsonify(detail=str(exception)), 400
+
+    return jsonify(job.id)
+
+
+@router.get("/client/jobs/<job_id>/zip")
+def client_job_zip(job_id: str):
+    """
+    Send a download's files in a zip.
+    """
+
+    job = current_client().jobs.get(job_id)
+    if job is None:
+        abort(404)
+
+    # Songs are already compressed, store them as they are
+    archive = tempfile.TemporaryFile()  # pylint: disable=consider-using-with
+    with zipfile.ZipFile(archive, "w") as zip_file:
+        for path in job.files():
+            if Path(path).is_file():
+                zip_file.write(path, job.relative(path))
+
+    archive.seek(0)
+
+    return send_file(
+        archive,
+        as_attachment=True,
+        download_name=f"{job.dirname}.zip",
+        mimetype="application/zip",
+    )
+
+
+@router.get("/client/jobs/<job_id>/file")
+def client_job_file(job_id: str):
+    """
+    Send one of a download's files (`name` query parameter, its path inside
+    the download's folder).
+    """
+
+    job = current_client().jobs.get(job_id)
+    name = request.args.get("name")
+    files = {job.relative(path): path for path in job.files()} if job else {}
+    if name not in files or not Path(files[name]).is_file():
+        abort(404)
+
+    return send_file(files[name], as_attachment=True)
+
+
+@router.route("/client/folders", methods=["GET", "POST"])
+def client_folders():
+    """
+    List the folders inside a folder (`path` query parameter, the home folder
+    by default), or create one (JSON body with `path` and `name`).
+    Only for a browser on the server's computer.
+    """
+
+    if not is_local():
+        return jsonify(detail="Folders can only be chosen on this computer"), 403
+
+    if request.method == "POST":
+        data = request.get_json()
+        name = str(data.get("name", "")).strip() if isinstance(data, dict) else ""
+        parent = Path(str(data.get("path", ""))) if name else Path()
+        if not parent.is_absolute() or name in (".", "..") or Path(name).name != name:
+            return jsonify(detail="Invalid folder name"), 400
+
+        try:
+            (parent / name).mkdir(exist_ok=True)
+        except OSError as exception:
+            return jsonify(detail=str(exception)), 400
+
+        return jsonify(path=str(parent / name))
+
+    folder = Path(request.args.get("path") or Path.home())
+    if not folder.is_absolute() or not folder.is_dir():
+        return jsonify(detail="Folder not found"), 404
+
+    try:
+        folders = sorted(
+            entry.name
+            for entry in folder.iterdir()
+            if entry.is_dir() and not entry.name.startswith((".", "$"))
+        )
+    except OSError:
+        folders = []
+
+    return jsonify(
+        path=str(folder),
+        parent=str(folder.parent) if folder.parent != folder else None,
+        folders=folders,
+        drives=[
+            f"{letter}:\\"
+            for letter in string.ascii_uppercase
+            if sys.platform == "win32" and os.path.exists(f"{letter}:\\")
+        ],
+    )
+
+
+# Runs apart from the server, a folder window needs its own main thread
+PICK_FOLDER = (
+    "import sys, tkinter, tkinter.filedialog as d; r = tkinter.Tk(); r.withdraw();"
+    "r.attributes('-topmost', True); print(d.askdirectory(initialdir=sys.argv[1]))"
+)
+
+
+@router.post("/client/folders/pick")
+def pick_folder():
+    """
+    Open the computer's folder window and answer with the folder the user
+    picked (`path`, empty if they closed it). JSON body with the `path` to
+    start in. Only for a browser on the server's computer.
+    """
+
+    if not is_local():
+        return jsonify(detail="Folders can only be chosen on this computer"), 403
+
+    data = request.get_json(silent=True)
+    start = str(data.get("path") or "") if isinstance(data, dict) else ""
+    picked = subprocess.run(
+        [sys.executable, "-c", PICK_FOLDER, start or str(Path.home())],
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        check=False,
+    )
+    if picked.returncode != 0:
+        return jsonify(detail="This computer can't open a folder window"), 501
+
+    path = picked.stdout.strip()
+    return jsonify(path=str(Path(path)) if path else "")
 
 
 @router.get("/client/downloads")
 def client_downloads():
     """
-    Show the client's queue.
+    Show the client's downloads.
     """
 
     client = current_client()
 
     return render_template(
         "download-list.html.j2",
-        downloads=client.songs.values(),
-        resolving=client.resolving,
+        jobs=list(client.jobs.values())[::-1],
         active=client.active,
-    )
-
-
-@router.route("/client/settings", methods=["GET", "POST"])
-def client_settings():
-    """
-    Show the settings form, or save the settings sent with it.
-    """
-
-    saved = None
-    if request.method == "POST":
-        try:
-            current_client().update_settings(
-                {
-                    "audio_providers": request.form.getlist("audio_providers"),
-                    "lyrics_providers": request.form.getlist("lyrics_providers"),
-                    "format": request.form.get("format"),
-                }
-            )
-            saved = True
-        except ValueError as exception:
-            app_state.logger.warning("Invalid settings, not saved: %s", exception)
-            saved = False
-
-    return render_template(
-        "settings-content.html.j2",
-        settings=current_client().downloader_settings,
-        saved=saved,
-        AUDIO_PROVIDERS=AUDIO_PROVIDERS,
-        LYRICS_PROVIDERS=LYRICS_PROVIDERS,
-        FORMATS=FFMPEG_FORMATS.keys(),
     )
 
 
