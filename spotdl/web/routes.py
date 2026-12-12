@@ -5,6 +5,7 @@ Module which contains the web UI pages and the API.
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import string
@@ -37,10 +38,12 @@ from spotdl.utils.web import (
     validate_search_term,
 )
 from spotdl.web.options import job_settings, option_sections
+from spotdl.web.playlist import check_playlist, update_playlist
 
 __all__ = ["router"]
 
 router = Blueprint("routes", __name__)
+logger = logging.getLogger(__name__)
 
 # Every text of the web UI, one JSON file per language, English is the default
 # and fills the texts another language leaves empty
@@ -399,6 +402,73 @@ def client_jobs():
         return failure(exception)
 
     return jsonify(job.id)
+
+
+@router.get("/playlist")
+def playlist():
+    """
+    Update a playlist downloaded in a folder of this computer.
+    """
+
+    return render_template("playlist.html.j2", local=is_local())
+
+
+@router.post("/client/playlist/check")
+def client_playlist_check():
+    """
+    Compare a downloaded playlist with Spotify (JSON body with `path`, `link`
+    and `settings`) and show what an update would do.
+    """
+
+    data = request.get_json()
+    if not is_local():
+        return failure("error.local_only", 403)
+
+    if not isinstance(data, dict):
+        return failure("error.invalid")
+
+    try:
+        check = check_playlist(
+            current_client(),
+            Path(str(data.get("path") or "")),
+            str(data.get("link") or "").strip(),
+            job_settings(data.get("settings") or {}),
+        )
+    except ValueError as exception:
+        return failure(exception)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Could not check the playlist")
+        return failure("error.playlist")
+
+    return render_template("playlist-check.html.j2", check=check)
+
+
+@router.post("/client/playlist/update")
+def client_playlist_update():
+    """
+    Update a checked playlist (JSON body with the check's `id`, `delete`,
+    `settings` and `cookies`).
+    """
+
+    data = request.get_json()
+    if not is_local():
+        return failure("error.local_only", 403)
+
+    if not isinstance(data, dict):
+        return failure("error.invalid")
+
+    try:
+        job = update_playlist(
+            current_client(),
+            str(data.get("id")),
+            data.get("delete") is True,
+            job_settings(data.get("settings") or {}),
+            data.get("cookies"),
+        )
+    except ValueError as exception:
+        return failure(exception)
+
+    return jsonify(job.id if job else None)
 
 
 @router.get("/client/jobs/<job_id>/zip")
