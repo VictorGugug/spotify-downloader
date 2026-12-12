@@ -1,428 +1,475 @@
 """
-Module which contains the web client routes and functions.
+Module which contains the web UI pages and the API.
 """
 
+import argparse
 import asyncio
+import re
 import uuid
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, Dict, List, Optional
 
-# from datastar_py.sse import DatastarEvent
-from datastar_py.fastapi import ReadSignals
-from datastar_py.fastapi import (
-    ServerSentEventGenerator as SSE,  # DatastarResponse,; read_signals,
+from flask import (
+    Blueprint,
+    abort,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
 )
-from fastapi import APIRouter, Request
-from fastapi.templating import Jinja2Templates
 
 from spotdl._version import __version__
 from spotdl.download.downloader import AUDIO_PROVIDERS, LYRICS_PROVIDERS
+from spotdl.types.album import Album
+from spotdl.types.artist import Artist
+from spotdl.types.playlist import Playlist
 from spotdl.types.song import Song
-from spotdl.utils.config import get_spotdl_path
+from spotdl.utils.arguments import create_parser
 from spotdl.utils.ffmpeg import FFMPEG_FORMATS
-from spotdl.utils.search import get_search_results
-from spotdl.utils.web import Client, app_state, validate_search_term
-from spotdl.web.utils import Signals, datastar_response, handle_signals
+from spotdl.utils.github import RateLimitError, get_latest_version, get_status
+from spotdl.utils.web import (
+    SEARCH_TIMEOUT,
+    WEB_EDITABLE_SETTINGS,
+    Client,
+    app_state,
+    get_client,
+    run_with_timeout,
+    validate_search_term,
+)
 
 __all__ = ["router"]
 
-router = APIRouter()
-
-templates = Jinja2Templates(directory=Path(__file__).parent / "components")
+router = Blueprint("routes", __name__)
 
 
-# PATHS
+def current_client() -> Client:
+    """
+    Get the client of the request, create it if needed. API calls name it
+    with the `client_id` query parameter, the web UI keeps it in a cookie.
+
+    ### Returns
+    - returns the client's state.
+    """
+
+    if "client" not in g:
+        client_id = request.args.get("client_id", request.cookies.get("client_id"))
+        try:
+            g.client = get_client(uuid.uuid4().hex if client_id is None else client_id)
+        except ValueError as exception:
+            abort(400, str(exception))
+
+    return g.client
+
+
+@router.after_request
+def save_client(response):
+    """
+    Keep the client ID in a cookie, so the web UI uses the same client.
+    """
+
+    # Ids from the query string are only for API calls, a link with one
+    # must not change the client a browser uses
+    if (
+        "client" in g
+        and "client_id" not in request.args
+        and request.cookies.get("client_id") != g.client.client_id
+    ):
+        response.set_cookie(
+            "client_id", g.client.client_id, httponly=True, samesite="Lax"
+        )
+
+    return response
+
+
+def from_this_site() -> bool:
+    """
+    Whether the request comes from the web UI's own pages or an address the
+    user typed, not from another website. Browsers say it in Sec-Fetch-Site,
+    scripts that don't send it are allowed.
+    """
+
+    return request.headers.get("Sec-Fetch-Site", "none") in ("same-origin", "none")
+
+
+@router.before_request
+def block_other_sites():
+    """
+    Ignore downloads and changes that another website asks the browser for.
+    """
+
+    if request.method == "POST" and not from_this_site():
+        abort(403)
+
+
+@router.errorhandler(400)
+@router.errorhandler(500)
+def handle_error(error):
+    """
+    Send errors as JSON.
+    """
+
+    return jsonify(detail=error.description), error.code
+
+
+def search_songs(search_term: str) -> List[Dict[str, Any]]:
+    """
+    Search Spotify for songs.
+
+    ### Arguments
+    - search_term: The search term.
+
+    ### Returns
+    - returns the details the search results show for each song. Getting the
+    full metadata of every result would take a few requests per song.
+    """
+
+    if not search_term.strip():
+        return []
+
+    songs = []
+    for track in Song.search(search_term).get("tracks", {}).get("items", []):
+        images = track["album"]["images"]
+        songs.append(
+            {
+                "name": track["name"],
+                "artists": [artist["name"] for artist in track["artists"]],
+                "album_name": track["album"]["name"],
+                "cover_url": (
+                    max(images, key=lambda image: image["width"])["url"]
+                    if images
+                    else None
+                ),
+                "explicit": track["explicit"],
+                "url": f"https://open.spotify.com/track/{track['id']}",
+            }
+        )
+
+    return songs
+
+
+def download_song(client: Client, url: str) -> Optional[Path]:
+    """
+    Download a song for a client.
+
+    ### Arguments
+    - client: The client's state.
+    - url: The song's url.
+
+    ### Returns
+    - returns the path of the downloaded file, or None if the download failed.
+    """
+
+    song = Song.from_url(url)
+    app_state.logger.info("Downloading song: %s", song.display_name)
+
+    # Downloads run on the app's event loop, so they keep going
+    # even if the browser leaves the page
+    _, path = asyncio.run_coroutine_threadsafe(
+        client.downloader.pool_download(song), app_state.loop
+    ).result()
+
+    if path is None:
+        app_state.logger.error("Failure downloading %s", song.display_name)
+
+    return path
+
+
+# PAGES
 
 
 @router.get("/")
-async def home(request: Request):
+def home():
     """
-    Handle the home page request.
+    Show the home page.
     """
-    return templates.TemplateResponse(
-        request=request,
-        name="home.html.j2",
-        context={"__version__": __version__},
-    )
+
+    # Make the client now, so the page's requests all use the same cookie
+    current_client()
+
+    return render_template("home.html.j2")
 
 
 @router.get("/search")
-async def search(q: Optional[str], request: Request):
+def search():
     """
-    Handle the search input.
+    Show the search page, the results are loaded by `/client/search`.
     """
-    return templates.TemplateResponse(
-        request=request,
-        name="search.html.j2",
-        context={"__version__": __version__, "search_term": q},
-    )
+
+    search_term = request.args.get("q", "").strip()
+    if validate_search_term(search_term) and from_this_site():
+        current_client().enqueue(search_term.split())
+        return redirect("/downloads")
+
+    current_client()
+
+    return render_template("search.html.j2", search_term=search_term)
 
 
 @router.get("/downloads")
-async def downloads(request: Request):
+def downloads():
     """
-    Handle the downloads page request.
+    Show the downloads page, the queue is loaded by `/client/downloads`.
     """
-    return templates.TemplateResponse(
-        request=request,
-        name="downloads.html.j2",
-        context={
-            "__version__": __version__,
-        },
-    )
+
+    current_client()
+
+    return render_template("downloads.html.j2")
 
 
-# ACTIONS
+# WEB UI ACTIONS
 
 
-@router.get("/client/load")
-@datastar_response
-async def handle_get_client_load(datastar_signals: ReadSignals):
+@router.get("/client/status")
+def client_status():
     """
-    Handle the loading of the client.
+    Get the number of songs in the client's queue.
     """
-    app_state.logger.info("Loading client...")
-    signals = handle_signals(datastar_signals)
-    if not signals.client_id:
-        # Generate a new client ID if not provided
-        app_state.logger.warning("No client ID provided, generating a new one.")
-        signals.client_id = uuid.uuid4().hex
-        client = Client(signals.client_id)
-    else:
-        found_client = Client.get_instance(signals.client_id)
-        if found_client is None:
-            # Create a new client if not found
-            app_state.logger.warning(
-                f"Client {signals.client_id} not found, creating new client..."
-            )
-            signals.client_id = uuid.uuid4().hex
-            client = Client(signals.client_id)
-        else:
-            client = found_client
-    await client.connect()
 
-    # First send the client ID and then the home template.
-    yield SSE.patch_elements("""<div id="status"></div>""")
-    # Send the client ID to the client
-    yield SSE.patch_signals(
-        {
-            "client_id": client.client_id,
-        }
-    )
-    try:
-        while True:
-            yield SSE.patch_elements(f"""<div id="overall-completed-tasks">
-                {len(client.downloader.progress_handler.progress_tracker.songs)}
-                </div>""")
-            await asyncio.sleep(1)
-    finally:
-        app_state.logger.info(f"[{signals.client_id}] Unloading client...")
-        await client.disconnect()
+    return str(len(current_client().songs))
 
 
 @router.get("/client/search")
-@datastar_response
-async def handle_get_client_search(datastar_signals: ReadSignals):
+def client_search():
     """
-    Handle the search input.
+    Search for songs.
     """
-    app_state.logger.info("Loading search...")
-    signals = handle_signals(datastar_signals)
-    app_state.logger.info(f"[{signals.client_id}] Search term: {signals.search_term}")
-    is_valid_url = validate_search_term(signals.search_term)
 
-    if is_valid_url:
-        # redirect client to downloads page
-        app_state.logger.info(
-            f"[{signals.client_id}] Valid URL detected, redirecting to downloads..."
+    try:
+        songs = run_with_timeout(
+            search_songs, request.args.get("q", ""), timeout=SEARCH_TIMEOUT
         )
-        yield SSE.redirect("/downloads")
-        signals.song_url = signals.search_term
-        async for update in gen_download(signals):
-            yield update
+    except Exception as exception:  # pylint: disable=broad-exception-caught
+        app_state.logger.error("Search failed: %s", exception)
+        return render_template("search-list.html.j2", songs=[], error=exception)
 
-    songs = get_search_results(signals.search_term)
-    yield SSE.patch_elements(
-        templates.get_template("search-list.html.j2").render(
-            songs=songs,
-        )
-    )
+    return render_template("search-list.html.j2", songs=songs)
+
+
+@router.post("/client/download")
+def client_download():
+    """
+    Add a song to the client's queue.
+    """
+
+    current_client().enqueue([request.form.get("url", "")])
+
+    return "", 204
 
 
 @router.get("/client/downloads")
-@datastar_response
-async def handle_get_client_downloads(datastar_signals: ReadSignals):
+def client_downloads():
     """
-    Handle the retrieval of client downloads.
+    Show the client's queue.
     """
-    app_state.logger.info("Loading downloads...")
-    signals = handle_signals(datastar_signals)
-    app_state.logger.info(f"[{signals.client_id}] Downloads requested.")
-    client = Client.get_instance(signals.client_id)
-    if client is None:
-        app_state.logger.warning(
-            f"[{signals.client_id}] Client not found, cannot load downloads."
-        )
-        yield SSE.patch_elements(
-            templates.get_template("status-disconnected.html.j2").render()
-        )
-        return
-    while True:
-        client_song_downloads = (
-            client.downloader.progress_handler.progress_tracker.songs
-        )
-        yield SSE.patch_elements(
-            templates.get_template("download-list.html.j2").render(
-                client_song_downloads=client_song_downloads.values()
-            )
-        )
-        await asyncio.sleep(1)
 
+    client = current_client()
 
-@router.get("/client/settings")
-@datastar_response
-async def handle_get_client_settings(datastar_signals: ReadSignals):
-    """
-    Handle the retrieval of client settings.
-    """
-    signals = handle_signals(datastar_signals)
-    client = Client.get_instance(signals.client_id)
-    if client is None:
-        app_state.logger.warning(
-            f"Client {signals.client_id} not found, cannot update settings."
-        )
-        yield SSE.patch_elements(
-            templates.get_template("status-disconnected.html.j2").render()
-        )
-        return
-    app_state.logger.info(f"[{signals.client_id}] Sending client settings...")
-    yield SSE.patch_signals(
-        {
-            "downloader_settings": cast(Any, client.downloader_settings),
-        }
+    return render_template(
+        "download-list.html.j2",
+        downloads=client.songs.values(),
+        resolving=client.resolving,
+        active=client.active,
     )
 
 
-@router.post("/client/settings")
-@datastar_response
-async def handle_post_client_settings(datastar_signals: ReadSignals):
+@router.route("/client/settings", methods=["GET", "POST"])
+def client_settings():
     """
-    Handle the update of client settings.
+    Show the settings form, or save the settings sent with it.
     """
-    signals = handle_signals(datastar_signals)
-    client = Client.get_instance(signals.client_id)
-    error = None
-    if client is not None and signals.downloader_settings is not None:
-        app_state.logger.info(f"[{signals.client_id}] Updating settings...")
-        try:
-            client.update_settings(signals.downloader_settings)
-        except ValueError as exception:
-            error = str(exception)
-            app_state.logger.warning(
-                f"[{signals.client_id}] Invalid settings, not saved: {error}"
-            )
 
-    if client is not None and error is None:
-        yield SSE.patch_elements("""
-                <div id="settings-status">
-                    <div id="settings-is-saved" class="alert alert-success shadow-lg">
-                        <div>
-                            <svg 
-                            xmlns="http://www.w3.org/2000/svg" 
-                            class="stroke-current flex-shrink-0 h-6 w-6" 
-                            fill="none"
-                            viewBox="0 0 24 24">
-                                <path 
-                                stroke-linecap="round" 
-                                stroke-linejoin="round" 
-                                stroke-width="2"
-                                d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                            </svg>
-                            <span>Changes saved</span>
-                        </div>
-                    </div>
-                </div>
-            """)
-        yield SSE.patch_signals(
-            {
-                "downloader_settings": cast(Any, client.downloader_settings),
-            }
-        )
-    else:
-        if client is None:
-            app_state.logger.warning(
-                f"[{signals.client_id}] Client not found, cannot update settings."
-            )
-            yield SSE.patch_elements(
-                templates.get_template("status-disconnected.html.j2").render()
-            )
-        else:
-            # Put the settings shown in the UI back to the saved ones
-            yield SSE.patch_signals(
+    saved = None
+    if request.method == "POST":
+        try:
+            current_client().update_settings(
                 {
-                    "downloader_settings": cast(Any, client.downloader_settings),
+                    "audio_providers": request.form.getlist("audio_providers"),
+                    "lyrics_providers": request.form.getlist("lyrics_providers"),
+                    "format": request.form.get("format"),
                 }
             )
-        yield SSE.patch_elements("""
-                <div id="settings-status">
-                    <div id="settings-is-not-saved" class="alert alert-error shadow-lg">
-                        <div>
-                            <svg 
-                            xmlns="http://www.w3.org/2000/svg" 
-                            class="stroke-current 
-                            flex-shrink-0 h-6 w-6" 
-                            fill="none"
-                            viewBox="0 0 24 24">
-                                <path 
-                                stroke-linecap="round" 
-                                stroke-linejoin="round" 
-                                stroke-width="2"
-                d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" 
-                            />
-                            </svg>
-                            <span>Error! Unable to save settings</span>
-                        </div>
-                    </div>
-                </div>
-            """)
-    #  sleep for 3 seconds then clear the status message
-    await asyncio.sleep(3)
-    yield SSE.patch_elements("""
-            <div id="settings-status">
-            </div>
-        """)
+            saved = True
+        except ValueError as exception:
+            app_state.logger.warning("Invalid settings, not saved: %s", exception)
+            saved = False
 
-
-@router.post("/client/download/")
-@datastar_response
-async def handle_post_client_download(datastar_signals: ReadSignals):
-    """
-    Handle the download request from the client.
-    """
-    signals = handle_signals(datastar_signals)
-    async for update in gen_download(signals):
-        yield update
-
-
-# HELPERS
-
-
-async def gen_download(signals: Signals):
-    """
-    Generate the download process for the client.
-    """
-    client = Client.get_instance(signals.client_id)
-    if client is None:
-        app_state.logger.warning(
-            f"Client {signals.client_id} not found, cannot load downloads."
-        )
-        yield SSE.patch_elements(
-            templates.get_template("status-disconnected.html.j2").render()
-        )
-        return
-    app_state.logger.info(
-        f"[{signals.client_id}] Download requested: {signals.song_url}"
+    return render_template(
+        "settings-content.html.j2",
+        settings=current_client().downloader_settings,
+        saved=saved,
+        AUDIO_PROVIDERS=AUDIO_PROVIDERS,
+        LYRICS_PROVIDERS=LYRICS_PROVIDERS,
+        FORMATS=FFMPEG_FORMATS.keys(),
     )
-    yield SSE.patch_elements(f"""
-            <button id="download-{signals.song_url}" class="btn btn-primary btn-square loading">
-                </button>
-        """)
 
-    # Use the server's output setting, clients can't choose where files go
-    if app_state.web_settings.get("web_use_output_dir", False):
-        client.downloader.settings["output"] = app_state.downloader_settings["output"]
+
+# API
+
+
+@router.get("/api/connect")
+def connect_endpoint():
+    """
+    Create a client, named with the `client_id` query parameter.
+    """
+
+    current_client()
+
+    return jsonify(None)
+
+
+@router.get("/api/url")
+def songs_from_url():
+    """
+    Get the songs of a song, playlist, artist or album url (`url` query parameter).
+    """
+
+    url = request.args.get("url", "")
+    if "playlist" in url:
+        urls = Playlist.from_url(url).urls
+    elif "album" in url:
+        urls = Album.from_url(url).urls
+    elif "artist" in url:
+        urls = Artist.from_url(url).urls
     else:
-        client.downloader.settings["output"] = str(
-            (get_spotdl_path() / f"web/sessions/{client.client_id}").absolute()
-        )
+        urls = [url]
+
+    return jsonify([Song.from_url(song_url).json for song_url in urls])
+
+
+@router.get("/api/version")
+def version():
+    """
+    Get the current version.
+    """
+
+    return jsonify(__version__)
+
+
+@router.get("/api/songs/search")
+def query_search():
+    """
+    Search for songs (`query` query parameter).
+    """
+
+    return jsonify(search_songs(request.args.get("query", "")))
+
+
+@router.post("/api/download/url")
+def download_url():
+    """
+    Download a song (`url` query parameter), returns the file path.
+    """
 
     try:
-        # Fetch song metadata
-        song = Song.from_url(signals.song_url)
-        app_state.logger.info(f"Downloading song: {song}")
+        path = download_song(current_client(), request.args.get("url", ""))
+    except Exception as exception:  # pylint: disable=broad-exception-caught
+        app_state.logger.error("Error downloading! %s", exception)
+        abort(500, f"Error downloading: {exception}")
 
-        # Download Song
-        _, path = await client.downloader.pool_download(song)
-        yield SSE.patch_elements(f"""
-            <button id="download-{signals.song_url}" class="btn btn-primary btn-square">
-                    <iconify-icon icon="clarity:check-line" style="font-size: 24px"></iconify-icon>
-                </button>
-        """)
+    if path is None:
+        abort(500, "Error downloading.")
 
-        if path is None:
-            app_state.logger.error(f"Failure downloading {song.name}")
-
-        # return str(path.absolute())
-
-    except Exception as exception:
-        app_state.logger.error(f"Error downloading! {exception}")
+    return jsonify(str(path.absolute()))
 
 
-# COMPONENTS
-
-
-@router.get("/client/component/settings-content")
-@datastar_response
-async def handle_get_client_component_settings(datastar_signals: ReadSignals):
+@router.get("/api/download/file")
+def download_file():
     """
-    Handle the request for the client settings component.
+    Send a downloaded file (`file` query parameter) as attachment.
     """
-    signals = handle_signals(datastar_signals)
-    client = Client.get_instance(signals.client_id)
-    if client is None:
-        app_state.logger.warning(
-            f"Client {signals.client_id} not found, cannot update settings."
+
+    expected_dir = current_client().output_dir
+
+    # Resolve both paths so ".." segments and symlinks can't escape the directory
+    file_path = Path(request.args.get("file", "")).resolve()
+    if (file_path.suffix[1:] not in FFMPEG_FORMATS) or (
+        not file_path.is_relative_to(expected_dir.resolve())
+    ):
+        abort(400, "Invalid download path.")
+
+    return send_file(file_path, as_attachment=True)
+
+
+@router.get("/api/settings")
+def get_settings():
+    """
+    Get the client's settings.
+    """
+
+    return jsonify(current_client().downloader_settings)
+
+
+@router.post("/api/settings/update")
+def update_settings():
+    """
+    Update the client's settings (JSON body), returns the new settings.
+    """
+
+    try:
+        settings = current_client().update_settings(request.get_json(silent=True))
+    except ValueError as exception:
+        abort(400, str(exception))
+
+    return jsonify(settings)
+
+
+def version_numbers(text: str) -> List[int]:
+    """
+    Get the numbers of a version, so "4.10.0" compares as newer than "4.9.0".
+
+    ### Arguments
+    - text: The version, like "v4.6.0".
+
+    ### Returns
+    - returns the numbers in the version.
+    """
+
+    return [int(number) for number in re.findall(r"\d+", text)]
+
+
+@router.get("/api/check_update")
+def check_update():
+    """
+    Check if there is a newer version.
+    """
+
+    try:
+        _, ahead, _ = get_status(__version__, "master")
+        return jsonify(ahead > 0)
+    except RuntimeError:
+        return jsonify(
+            version_numbers(get_latest_version()) > version_numbers(__version__)
         )
-        yield SSE.patch_elements(
-            templates.get_template("status-disconnected.html.j2").render()
-        )
-        return
-    app_state.logger.info(f"[{signals.client_id}] Loading settings view...")
-    # clear state
-    yield SSE.patch_elements("""<div id="component-settings-content"></div>""")
-    # render the settings content
-    yield SSE.patch_elements(
-        templates.get_template("settings-content.html.j2").render(
-            downloader_settings=client.downloader_settings,
-            AUDIO_PROVIDERS=AUDIO_PROVIDERS,
-            LYRICS_PROVIDERS=LYRICS_PROVIDERS,
-            FORMATS=FFMPEG_FORMATS.keys(),
-        )
-    )
-    # spotify_client = SpotifyClient()
-    # print(f"{spotify_client = }")
-    yield SSE.patch_signals(
-        {
-            "downloader_settings": cast(Any, client.downloader_settings),
-            # "spotify_settings": {
-            #     "client_id": spotify_client.credential_manager.client_id
-            # },
+    except RateLimitError:
+        return jsonify(False)
+
+
+@router.get("/api/options_model")
+def get_options():
+    """
+    Get the settings the web UI can change, with their type, choices and default.
+    """
+
+    options = {}
+    for action in create_parser()._actions:  # pylint: disable=protected-access
+        if action.dest not in WEB_EDITABLE_SETTINGS:
+            continue
+
+        type_name = ""
+        if action.type is not None:
+            type_name = getattr(action.type, "__objclass__", action.type).__name__
+        if isinstance(action, argparse._StoreConstAction):  # pylint: disable=W0212
+            type_name = "bool"
+        if action.choices is not None and action.nargs == "*":
+            type_name = "list"
+
+        options[action.dest] = {
+            "type": type_name,
+            "choices": list(action.choices) if action.choices else None,
+            "default": app_state.downloader_settings.get(action.dest, None),
+            "help": action.help,
         }
-    )
 
-
-@router.get("/client/component/search-input-rotating-placeholder")
-@datastar_response
-async def handle_client_component_search_input_rotating_placeholder():
-    """
-    Handle the search input rotating placeholder component.
-    """
-    app_state.logger.info("Loading rotating-placeholder...")
-    placeholder_items = [
-        "All Eyes On Me - Bo Burnham",
-        "https://open.spotify.com/track/4vfN00PlILRXy5dcXHQE9M?si=e4d9e7c044dd4a8f",
-        "Lil Wayne",
-        "Drive - Miley Cyrus",
-        "Sofia - TMG",
-        "Lightning Crashes - Live",
-    ]
-    index = 0
-    while True:
-        t = templates.get_template("search-input-rotating-placeholder.html.j2").render(
-            placeholder_item=placeholder_items[index]
-        )
-        yield SSE.patch_elements(t)
-        await asyncio.sleep(5)
-        index += 1
-        if index >= len(placeholder_items):
-            index = 0
+    return jsonify(options)
