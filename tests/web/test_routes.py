@@ -1,7 +1,10 @@
 import io
+import json
+import re
 import subprocess
 import time
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -192,6 +195,58 @@ def test_options_only_offer_safe_settings(http, client):
     ]:
         assert flag not in local
     assert "--m3u" in local and "--genius-access-token" in local
+
+
+def test_language_files_match():
+    english, spanish = [
+        json.loads((routes.LOCALES / f"{language}.json").read_text("utf-8"))
+        for language in routes.LANGUAGES
+    ]
+
+    assert list(english) == sorted(english)
+    assert list(spanish) == sorted(spanish)
+    assert english.keys() == spanish.keys()
+
+
+def test_texts_used_exist():
+    english = routes.locale_texts("en")
+    web = Path(routes.__file__).parent
+    used = set()
+    for path in [*web.glob("components/*.j2"), web / "static/assets/spotdl.js"]:
+        used |= set(re.findall(r"\bt\(\s*[\"']([\w.]+)[\"']", path.read_text("utf-8")))
+    # Keys built in the templates, like "status." ~ message, are added here
+    used = {key for key in used if not key.endswith(".")}
+    used |= {f"language.{language}" for language in routes.LANGUAGES}
+    for section in [*options.WEB_OPTION_SECTIONS, "cookies"]:
+        used.add(f"section.{section}")
+    for key in options.WEB_OPTION_KEYS:
+        used |= {f"option.{key}.title", f"option.{key}.help"}
+
+    assert used - english.keys() == set()
+
+
+def test_pages_use_the_chosen_language(http, client):
+    english = http.get("/client/options?client_id=test-client").text
+    http.set_cookie("lang", "es")
+    spanish = http.get("/client/options?client_id=test-client").text
+    http.set_cookie("lang", "xx")
+    unknown = http.get("/client/options?client_id=test-client").text
+
+    assert "Download options" in english and "Download options" in unknown
+    assert "Opciones de descarga" in spanish
+    # Empty English descriptions show spotDL's own help
+    assert "The format to download the song in." in english
+    assert "El formato en que se descarga la canción." in spanish
+
+
+def test_empty_texts_fall_back_to_english(monkeypatch, tmp_path):
+    (tmp_path / "en.json").write_text('{"a": "One", "b": "Two"}', "utf-8")
+    (tmp_path / "es.json").write_text('{"a": "Uno", "b": ""}', "utf-8")
+    monkeypatch.setattr(routes, "LOCALES", tmp_path)
+    routes.locale_texts.cache_clear()
+
+    assert routes.locale_texts("es") == {"a": "Uno", "b": "Two"}
+    routes.locale_texts.cache_clear()
 
 
 def test_start_job(http, client, monkeypatch):

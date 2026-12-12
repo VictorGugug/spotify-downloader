@@ -23,7 +23,7 @@ __all__ = ["WEB_OPTION_SECTIONS", "option_sections", "job_settings", "inside_fol
 # Nothing that runs commands or reads files on the server, the files these
 # options write always go inside the download's folder.
 WEB_OPTION_SECTIONS = {
-    "Sources": [
+    "sources": [
         "audio_providers",
         "lyrics_providers",
         "genius_token",
@@ -32,8 +32,8 @@ WEB_OPTION_SECTIONS = {
         "only_verified_results",
         "ytm_data",
     ],
-    "Audio": ["format", "bitrate", "threads", "sponsor_block"],
-    "File names": [
+    "audio": ["format", "bitrate", "threads", "sponsor_block"],
+    "file_names": [
         "output",
         "overwrite",
         "restrict",
@@ -42,15 +42,15 @@ WEB_OPTION_SECTIONS = {
         "playlist_retain_track_cover",
         "id3_separator",
     ],
-    "Lyrics and metadata": ["generate_lrc", "skip_album_art", "fetch_albums"],
-    "Filters": ["skip_explicit", "album_type", "ignore_albums"],
-    "Existing files": [
+    "lyrics_metadata": ["generate_lrc", "skip_album_art", "fetch_albums"],
+    "filters": ["skip_explicit", "album_type", "ignore_albums"],
+    "existing_files": [
         "detect_formats",
         "scan_for_songs",
         "create_skip_file",
         "respect_skip_file",
     ],
-    "Extra files": ["m3u", "archive", "save_file", "save_errors", "add_unavailable"],
+    "extra_files": ["m3u", "archive", "save_file", "save_errors", "add_unavailable"],
 }
 
 WEB_OPTION_KEYS = [key for keys in WEB_OPTION_SECTIONS.values() for key in keys]
@@ -83,7 +83,7 @@ def option_sections() -> List[Tuple[str, List[Dict[str, Any]]]]:
     defaults from the server's settings.
 
     ### Returns
-    - returns a list of (section title, fields).
+    - returns a list of (section id, fields), ids are keys in the language files.
     """
 
     actions = {
@@ -97,7 +97,7 @@ def option_sections() -> List[Tuple[str, List[Dict[str, Any]]]]:
 
     return [
         (
-            title,
+            section,
             [
                 {
                     "key": key,
@@ -112,7 +112,7 @@ def option_sections() -> List[Tuple[str, List[Dict[str, Any]]]]:
                 for key in keys
             ],
         )
-        for title, keys in WEB_OPTION_SECTIONS.items()
+        for section, keys in WEB_OPTION_SECTIONS.items()
     ]
 
 
@@ -144,7 +144,7 @@ def job_settings(sent: Any) -> DownloaderOptions:
     settings["output"] = relative_output(settings["output"])
     for key, value in sent.items():
         if key not in allowed:
-            raise ValueError(f"{key} can't be changed from the web UI")
+            raise ValueError("error.not_allowed", {"option": key})
 
         if key in SECRET_SETTINGS and not value:
             continue
@@ -158,12 +158,12 @@ def job_settings(sent: Any) -> DownloaderOptions:
             and value
             and not (inside_folder(value) and plain_file_name(key, value))
         ):
-            raise ValueError(f"{key} must be a file name inside the folder")
+            raise ValueError("error.inside_folder", {"option": key})
 
         settings[key] = value
 
     if not inside_folder(settings["output"] or ""):
-        raise ValueError("The output template must be a file name inside the folder")
+        raise ValueError("error.inside_folder", {"option": "output"})
 
     return DownloaderOptions(**settings)  # type: ignore
 

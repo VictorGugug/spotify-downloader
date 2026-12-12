@@ -349,7 +349,6 @@ class Client:
         # title and songs, and the downloads started from the web UI
         self.results: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Job] = {}
-
         self.lock = threading.Lock()
         self.last_seen = time.monotonic()
 
@@ -470,16 +469,16 @@ class Client:
         links = [link for link in links if validate_search_term(link)]
         urls = [url for url in urls if isinstance(url, str)]
         if not links or not urls:
-            raise ValueError("Choose the songs to download")
+            raise ValueError("js.no_songs")
 
         mode = destination.get("mode")
         if mode not in ("folder", "picker", "browser"):
-            raise ValueError("Choose where to save the songs")
+            raise ValueError("js.no_mode")
 
         if cookies is not None and (
             not isinstance(cookies, str) or len(cookies) > MAX_COOKIES_SIZE
         ):
-            raise ValueError("Invalid cookies file")
+            raise ValueError("error.cookies")
 
         job = Job(
             uuid.uuid4().hex[:12],
@@ -490,7 +489,7 @@ class Client:
         if mode == "folder":
             job.folder = Path(str(destination.get("path", "")))
             if not job.folder.is_absolute() or not job.folder.is_dir():
-                raise ValueError("Choose an existing folder")
+                raise ValueError("error.folder")
 
         self.jobs[job.id] = job
         threading.Thread(
@@ -685,7 +684,7 @@ def job_title(songs: List[Song]) -> str:
     - songs: The songs.
 
     ### Returns
-    - returns the title.
+    - returns the title, empty for songs from different lists.
     """
 
     list_names = {song.list_name for song in songs}
@@ -695,7 +694,8 @@ def job_title(songs: List[Song]) -> str:
     if len(songs) == 1:
         return songs[0].display_name
 
-    return f"{len(songs)} songs"
+    # The page names it by its number of songs
+    return ""
 
 
 def run_with_timeout(func: Callable, *args: Any, timeout: float) -> Any:
