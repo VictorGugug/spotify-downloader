@@ -334,6 +334,28 @@ def client_status():
     )
 
 
+@router.post("/client/jobs/remove")
+def remove_jobs():
+    """
+    Remove a finished download from the menu and the queue (JSON body with `id`),
+    or all of them when `id` is null. Running downloads can't be stopped, they stay.
+    """
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return failure("error.invalid")
+
+    client = current_client()
+    for job in list(client.jobs.values()):
+        if data.get("id") in (None, job.id) and job.status not in (
+            "Preparing",
+            "Downloading",
+        ):
+            del client.jobs[job.id]
+
+    return client_status()
+
+
 @router.get("/client/search")
 def client_search():
     """
