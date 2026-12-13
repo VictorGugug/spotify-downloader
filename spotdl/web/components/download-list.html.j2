@@ -15,12 +15,12 @@
         {% for job in jobs %}
         {% set files = job.files() %}
         {% set songs = job.songs.values()|selectattr("path")|map(attribute="path")|list %}
-        <div class="card card-bordered my-2 shadow-lg bg-base-100" data-job="{{ job.id }}" data-mode="{{ job.mode }}"
+        <div id="job-{{ job.id }}" class="card card-bordered my-2 shadow-lg bg-base-100 scroll-mt-4" data-job="{{ job.id }}" data-mode="{{ job.mode }}"
             data-done="{{ (job.status == 'Done')|tojson }}" data-subfolder="{{ job.subfolder|tojson }}"
             data-dir="{{ job.dirname }}">
             <div class="card-body p-4">
                 <div class="flex flex-wrap items-center gap-2">
-                    <h2 class="card-title flex-1">{{ job.title or t("search.songs", count=job.songs|length) }}</h2>
+                    <h2 class="card-title flex-1">{{ t("status.Preparing") if job.status == "Preparing" else job.title or t("search.songs", count=job.songs|length) }}</h2>
                     <span class="badge">{{ job.finished }}/{{ job.songs|length }}</span>
                     <span class="badge {{ 'badge-error' if job.status.startswith('Error') }}">{{ t("status." ~ job.status, job.status) }}</span>
                     {% if job.mode == "browser" and job.status == "Done" and files %}

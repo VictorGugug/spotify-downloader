@@ -28,20 +28,34 @@
                 </div>
             </form>
             <div class="navbar-end flex-1 sm:flex-initial sm:w-1/2">
-                <select class="select select-sm w-auto text-base-content" aria-label="{{ t('nav.language') }}"
-                    onchange="setLanguage(this.value)">
-                    {% for code in languages %}
-                    <option value="{{ code }}" {{ "selected" if code == lang }}>{{ t("language." ~ code) }}</option>
-                    {% endfor %}
-                </select>
                 <div id="status" class="btn btn-ghost btn-circle m-2" title="{{ t('nav.status') }}" onclick="window.location.reload()">
                     {{ icon("disconnect") }}
                 </div>
-                <div class="mx-2 indicator">
-                    <div class="indicator-item indicator-top indicator-end badge badge-secondary">
-                        <p id="overall-completed-tasks">0</p>
+                {# Settings of the page, the ones of each download are in its options #}
+                <div class="dropdown dropdown-end">
+                    <div tabindex="0" role="button" class="btn btn-ghost btn-circle" title="{{ t('nav.settings') }}">{{ icon("settings") }}</div>
+                    <ul id="settings-menu" tabindex="0" class="dropdown-content menu z-20 mt-2 w-72 rounded-box bg-base-100 text-base-content shadow-lg">
+                        <li class="menu-title">{{ t("nav.settings") }}</li>
+                        <li>
+                            <label class="flex justify-between">
+                                {{ t("nav.language") }}
+                                <select class="select select-sm w-auto" onchange="setLanguage(this.value)">
+                                    {% for code in languages %}
+                                    <option value="{{ code }}" {{ "selected" if code == lang }}>{{ t("language." ~ code) }}</option>
+                                    {% endfor %}
+                                </select>
+                            </label>
+                        </li>
+                    </ul>
+                </div>
+                <div class="dropdown dropdown-end mx-2">
+                    <div class="indicator">
+                        <span id="overall-completed-tasks" class="indicator-item indicator-top indicator-end badge badge-secondary">0</span>
+                        <div tabindex="0" role="button" class="btn btn-circle" title="{{ t('nav.downloads') }}">{{ icon("download-cloud") }}</div>
                     </div>
-                    <a class="btn btn-circle" href="/downloads" title="{{ t('nav.downloads') }}">{{ icon("download-cloud") }}</a>
+                    <div tabindex="0" class="dropdown-content z-20 mt-2 w-80 max-h-[70vh] overflow-y-auto rounded-box bg-base-100 text-base-content shadow-lg">
+                        <ul id="jobs-menu" class="menu w-full"></ul>
+                    </div>
                 </div>
             </div>
         </div>
