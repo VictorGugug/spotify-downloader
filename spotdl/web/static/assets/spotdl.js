@@ -377,12 +377,73 @@ async function startDownload() {
         return;
     }
     const job = await response.json();
+    addToHistory();
     store.set("last", withoutSecrets(request));
     if (request.destination.mode === "picker") {
         await folderStore("readwrite", (s) => s.put(pickedFolder, job));
         await folderStore("readwrite", (s) => s.put(pickedFolder, "last"));
     }
     window.location = "/downloads";
+}
+
+// HISTORY, kept in this browser only: one entry per album, playlist or search
+
+function addToHistory() {
+    const date = new Date().toISOString();
+    const entries = new Map();
+    for (const box of document.querySelectorAll("input[name=url]:checked")) {
+        const link = box.dataset.link;
+        const label = box.closest("label");
+        const song = {
+            url: box.value,
+            name: label.querySelector(".font-semibold").firstChild.textContent.trim(),
+            artists: label.querySelector(".text-sm")?.textContent.trim() ?? "",
+        };
+        if (!entries.has(link)) {
+            // A song found by a text search has no album or playlist of its own
+            const group = box.closest(".card-body").querySelector(".card-title").textContent.trim();
+            entries.set(link, { date, link, title: link === song.url ? song.name : group, songs: [] });
+        }
+        entries.get(link).songs.push(song);
+    }
+    // ponytail: capped at 500 entries, localStorage holds a few MB
+    store.set("history", [...entries.values(), ...store.get("history", [])].slice(0, 500));
+}
+
+// Downloading again goes through the search, to pick the songs and options
+const searchLink = (link) => "/search?" + new URLSearchParams({ q: link });
+
+function showHistory() {
+    const history = store.get("history", []);
+    const list = document.getElementById("history-list");
+    list.replaceChildren();
+    document.getElementById("history-empty").hidden = history.length > 0;
+    history.forEach((entry, index) => {
+        const card = document.getElementById("history-entry").content.cloneNode(true);
+        card.querySelector("[data-title]").textContent = entry.title;
+        card.querySelector("[data-date]").textContent = new Date(entry.date).toLocaleString();
+        card.querySelector("[data-count]").textContent = t("js.songs", { count: entry.songs.length });
+        card.querySelector("[data-again]").href = searchLink(entry.link);
+        card.querySelector("[data-remove]").onclick = () => {
+            history.splice(index, 1);
+            store.set("history", history);
+            showHistory();
+        };
+        for (const song of entry.songs) {
+            const item = document.getElementById("history-song").content.cloneNode(true);
+            item.querySelector("[data-name]").textContent = song.name;
+            item.querySelector("[data-artists]").textContent = song.artists;
+            item.querySelector("[data-again]").href = searchLink(song.url);
+            card.querySelector("[data-songs]").append(item);
+        }
+        list.append(card);
+    });
+}
+
+function clearHistory() {
+    if (!confirm(t("js.history_clear"))) return;
+    localStorage.removeItem("spotdl:history");
+    showHistory();
 }
 
 // UPDATE A PLAYLIST

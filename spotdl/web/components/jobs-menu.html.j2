@@ -1,4 +1,4 @@
-<ul id="jobs-menu" class="menu w-full" data-count="{{ jobs|length }}">
+<ul id="jobs-menu" class="menu w-full flex-nowrap [&>li]:flex-nowrap" data-count="{{ jobs|length }}">
     {% for job in jobs %}
     <li>
         <a href="/downloads#job-{{ job.id }}" class="flex items-center gap-2">
@@ -18,4 +18,5 @@
     <li class="menu-disabled"><span>{{ t("menu.empty") }}</span></li>
     {% endfor %}
     <li><a href="/downloads" class="justify-center font-semibold">{{ t("menu.all") }}</a></li>
+    <li><a href="/history" class="justify-center">{{ t("nav.history") }}</a></li>
 </ul>

@@ -284,6 +284,15 @@ def search():
     )
 
 
+@router.get("/history")
+def history():
+    """
+    Show the download history, the browser keeps it and fills the page.
+    """
+
+    return render_template("history.html.j2")
+
+
 @router.get("/downloads")
 def downloads():
     """
