@@ -1,16 +1,14 @@
-<div id="download-list">
-    {# {% for client_song_download in client_song_downloads %}
-    <div class="song">
-        <h2>{{ client_song_download.song.title }}</h2>
-        <p>{{ client_song_download.song.artist }}</p>
-        <p>Progress: {{ client_song_download.progress }}%</p>
-        <p>Status: {{ client_song_download.message }}</p>
-    </div>
-    {% endfor %} #}
-
+{% from "icons.html.j2" import icon %}
+<div id="download-list" data-active="{{ active|tojson }}">
     <div class="m-2">
         <h1 class="m-4 text-xl">Queue</h1>
-        {% if client_song_downloads|length == 0 %}
+        {% for link, status in resolving.items() %}
+        <div class="alert {{ 'alert-info' if status == 'Resolving' else 'alert-error' }} shadow-lg my-2">
+            {% if status == "Resolving" %}<span class="loading loading-spinner"></span>{% endif %}
+            <span class="break-all">{{ status }}: {{ link }}</span>
+        </div>
+        {% endfor %}
+        {% if not downloads and not resolving %}
         <div class="alert alert-error shadow-lg">
             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
                 class="stroke-current flex-shrink-0 w-6 h-6">
@@ -19,46 +17,33 @@
             </svg>
             <span>No downloads are queued. Search for a song to begin.</span>
         </div>
-        {% else %}
+        {% elif downloads %}
         <div class="carousel carousel-end bg-base-200 rounded-box shadow-lg">
-            {% for client_song_download in client_song_downloads %}
-            <div key="{{ loop.index }}" class="carousel-item h-48">
-                <img src="{{ client_song_download.song.cover_url }}" />
+            {% for download in downloads if download.song.cover_url %}
+            <div class="carousel-item h-48">
+                <img src="{{ download.song.cover_url }}" />
             </div>
             {% endfor %}
         </div>
 
         <div class="card card-bordered my-2 shadow-lg card-compact bg-base-100">
-            {% for client_song_download in client_song_downloads %}
-            <div key="{{ loop.index }}" class="card-body grid grid-rows-1">
-                <h2 class="card-title">
-                    {{ client_song_download.song.name }} - {{ client_song_download.song.artist }}
-                </h2>
-
-                <p>
-                    {{ client_song_download.song.album_name }}
-                </p>
+            {% for download in downloads %}
+            <div class="card-body grid grid-rows-1">
+                <h2 class="card-title">{{ download.song.name }} - {{ download.song.artist }}</h2>
+                <p>{{ download.song.album_name or "" }}</p>
                 <div class="stat-figure text-primary flex space-x-2 items-center">
-                    {# <div v-if="client_song_download.isErrored()" class="badge badge-error gap-2">
-                        error
-                    </div> #}
-                    <span class="badge">
-                        {{ client_song_download.message }}
+                    <span class="badge {{ 'badge-error' if download.message == 'Error' }}">
+                        {{ download.message }}
                     </span>
-                    {# <button class="btn btn-error btn-outline btn-square"
-                        @click="dm.remove(client_song_download.song)">
-                        <Icon icon="clarity:trash-line" class="h-6 w-6" />
-                    </button> #}
-                    {# {{client_song_download}} #}
-                    {% if client_song_download.progress == 100 %}
-                    <a class="btn btn-square btn-ghost" data-attr="{href:'/api/download/file?file={{ client_song_download.path|urlencode|replace('
-                        /', '%2f' ) }}&client_id=' + $client_id}" download>
-                        <iconify-icon icon="clarity:download-line" style="font-size: 24px"></iconify-icon>
-                    </a>
-                    {% elif client_song_download.progress == 0 %}
-                    <button class="btn btn-circle btn-ghost loading"></button>
+                    {% if download.message == "Error" %}
+                    {% elif download.path %}
+                    <a class="btn btn-square btn-ghost" href="/api/download/file?file={{ download.path|urlencode }}"
+                        download>{{ icon("download") }}</a>
+                    {% elif download.progress == 100 %}
+                    {% elif download.progress == 0 %}
+                    <span class="loading loading-spinner"></span>
                     {% else %}
-                    <progress class="progress w-56" value="{{client_song_download.progress}}" max="100"></progress>
+                    <progress class="progress w-56" value="{{ download.progress }}" max="100"></progress>
                     {% endif %}
                 </div>
             </div>
@@ -66,6 +51,4 @@
         </div>
         {% endif %}
     </div>
-
-
 </div>

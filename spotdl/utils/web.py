@@ -1,50 +1,47 @@
 """
 Module which contains the web server related function
-FastAPI routes/classes etc.
+Flask routes/classes etc.
 """
 
 import argparse
 import asyncio
 import logging
 import mimetypes
+import os
 import re
 import threading
+import time
 from argparse import Namespace
-from typing import Any, Dict, Optional, Union
-
-from fastapi import FastAPI, HTTPException, Query, Response
-from fastapi.staticfiles import StaticFiles
-from starlette.types import Scope
-from uvicorn import Server
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from spotdl.download.downloader import Downloader
-from spotdl.download.progress_handler import ProgressHandler, SongTracker
+from spotdl.download.progress_handler import ClientSongDownload, ProgressHandler
 from spotdl.types.options import DownloaderOptions, WebOptions
+from spotdl.types.song import Song
 from spotdl.utils.arguments import create_parser
-from spotdl.utils.config import DOWNLOADER_OPTIONS, create_settings_type
+from spotdl.utils.config import (
+    DOWNLOADER_OPTIONS,
+    create_settings_type,
+    get_spotdl_path,
+)
+from spotdl.utils.search import get_simple_songs
 
 __all__ = [
-    "ALLOWED_ORIGINS",
     "WEB_EDITABLE_SETTINGS",
-    "SPAStaticFiles",
     "Client",
+    "get_client",
+    "run_with_timeout",
     "ApplicationState",
     "app_state",
-    "get_current_state",
-    "get_client",
     "fix_mime_types",
     "validate_setting",
     "get_settings_changes",
 ]
 
 logger = logging.getLogger(__name__)
-
-ALLOWED_ORIGINS = [
-    "http://localhost:8800",
-    "http://127.0.0.1:8800",
-    "https://localhost:8800",
-    "https://127.0.0.1:8800",
-]
 
 # Settings that clients are allowed to view and change through the web UI.
 # Anything else (executable paths, extra yt-dlp/ffmpeg arguments, file paths,
@@ -86,6 +83,18 @@ WEB_EDITABLE_SETTINGS = {
     "respect_skip_file",
     "sync_remove_lrc",
 }
+
+CLIENT_ID_REGEX = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# Seconds a client can be idle before it is forgotten
+CLIENT_TIMEOUT = 60 * 60
+
+# Spotify can hang, give up after this many seconds and show an error
+SEARCH_TIMEOUT = 60
+RESOLVE_TIMEOUT = 600
+
+# Runs Spotify calls that might hang, so the caller can stop waiting
+spotify_calls = ThreadPoolExecutor()
 
 # Inclusive (min, max) bounds for integer settings, None means unbounded
 INT_SETTING_BOUNDS = {
@@ -176,62 +185,20 @@ def get_settings_changes(current: DownloaderOptions, settings: Any) -> Dict[str,
     return changes
 
 
-class SPAStaticFiles(StaticFiles):
-    """
-    Override the static files to serve the index.html and other assets.
-    """
-
-    async def get_response(self, path: str, scope: Scope) -> Response:
-        """
-        Serve static files from the SPA.
-
-        ### Arguments
-        - path: The path to the file.
-        - scope: The scope of the request.
-
-        ### Returns
-        - returns the response.
-        """
-
-        response = await super().get_response(path, scope)
-        if response.status_code == 404:
-            response = await super().get_response(".", scope)
-
-        response.headers.setdefault(
-            "Cache-Control", "max-age=0, no-cache, no-store, , must-revalidate"
-        )
-        response.headers.setdefault("Pragma", "no-cache")
-        response.headers.setdefault("Expires", "0")
-
-        return response
-
-
 class Client:
     """
     Holds the client's state.
     """
 
-    client_id: str
-    downloader: Downloader
-    downloader_settings: DownloaderOptions
-    disconnect_timer: Optional[threading.Timer] = None
-    # update_callback: Optional[Callable] = None
-    # update_stack: list[Dict[str, Any]] = []
-
-    def __init__(
-        self,
-        # websocket: WebSocket,
-        client_id: str,
-        # update_callback: Optional[Callable] = None,
-    ):
+    def __init__(self, client_id: str):
         """
-        Initialize the WebSocket handler.
+        Initialize the client.
+
         ### Arguments
-        - websocket: The WebSocket instance.
         - client_id: The client's ID.
-        - downloader_settings: The downloader settings.
         """
 
+        self.client_id = client_id
         self.downloader_settings = DownloaderOptions(
             **create_settings_type(
                 Namespace(config=False),
@@ -240,12 +207,17 @@ class Client:
             )  # type: ignore
         )
 
-        # self.websocket = websocket
-        self.client_id = client_id
-        # self.update_callback = update_callback
-        self.downloader = self.create_downloader()
+        # The client's queue, kept when the downloader is re-created
+        self.songs: Dict[str, ClientSongDownload] = {}
 
-        self.disconnect_timer = None
+        # Links being resolved into songs, with their status, and the songs
+        # already queued, so the same song is never downloaded twice
+        self.resolving: Dict[str, str] = {}
+        self.queued: Set[str] = set()
+        self.lock = threading.Lock()
+        self.last_seen = time.monotonic()
+
+        self.downloader = self.create_downloader()
 
     def create_downloader(self) -> Downloader:
         """
@@ -257,13 +229,112 @@ class Client:
 
         downloader = Downloader(settings=self.downloader_settings, loop=app_state.loop)
 
-        downloader.progress_handler = ProgressHandler(
-            simple_tui=True,
-            update_callback=self.song_update,
-            web_ui=True,
-        )
+        # Use the server's output setting, clients can't choose where files go
+        if not app_state.web_settings.get("web_use_output_dir", False):
+            downloader.settings["output"] = str(self.output_dir.absolute())
+        else:
+            downloader.settings["output"] = app_state.downloader_settings["output"]
+
+        downloader.progress_handler = ProgressHandler(simple_tui=True, web_ui=True)
+        downloader.progress_handler.progress_tracker.songs = self.songs
 
         return downloader
+
+    def enqueue(self, links: List[str]):
+        """
+        Download the songs of the given links in the background.
+        Links and songs that are already queued are skipped.
+
+        ### Arguments
+        - links: Song, album, playlist or artist links.
+        """
+
+        # Only Spotify links, the resolver also reads local files and searches
+        links = [link for link in links if validate_search_term(link)]
+        with self.lock:
+            links = [link for link in links if link not in self.resolving]
+            for link in links:
+                self.resolving[link] = "Resolving"
+
+        if links:
+            threading.Thread(target=self.download, args=(links,), daemon=True).start()
+
+    def download(self, links: List[str]):
+        """
+        Resolve links into songs and queue their downloads.
+
+        ### Arguments
+        - links: Song, album, playlist or artist links.
+        """
+
+        for link in links:
+            try:
+                songs = run_with_timeout(
+                    get_simple_songs, [link], timeout=RESOLVE_TIMEOUT
+                )
+            except Exception as exception:  # pylint: disable=broad-exception-caught
+                logger.error("Could not resolve %s: %s", link, exception)
+                self.resolving[link] = "Error: could not load this link"
+                continue
+
+            with self.lock:
+                new_songs = {s.url: s for s in songs if s.url not in self.queued}
+                self.queued.update(new_songs)
+                for url, song in new_songs.items():
+                    self.songs[url] = ClientSongDownload(song, 0, "Queued")
+                self.resolving.pop(link, None)
+
+            for song in new_songs.values():
+                asyncio.run_coroutine_threadsafe(
+                    self.download_song(song), app_state.loop
+                )
+
+    async def download_song(self, song: Song):
+        """
+        Download a song and keep its path, also when the file already existed.
+
+        ### Arguments
+        - song: The song to download.
+        """
+
+        # Songs from albums and playlists start without all their metadata,
+        # the downloader returns the complete song
+        song, path = await self.downloader.pool_download(song)
+        if song.url in self.songs:
+            self.songs[song.url].song = song
+            if path is not None:
+                self.songs[song.url].path = str(path)
+
+    @property
+    def active(self) -> bool:
+        """
+        Whether links are being resolved or songs are being downloaded.
+        """
+
+        return any(status == "Resolving" for status in self.resolving.values()) or any(
+            song.progress < 100 and song.message != "Error"
+            for song in self.songs.values()
+        )
+
+    @property
+    def output_dir(self) -> Path:
+        """
+        The directory the client's downloads are saved in.
+
+        ### Returns
+        - returns the directory.
+        """
+
+        if not app_state.web_settings.get("web_use_output_dir", False):
+            return get_spotdl_path() / f"web/sessions/{self.client_id}"
+
+        # Use the static part of the server's output template, if it ends
+        # partway through a file name, use the directory that file would be in
+        output_prefix = app_state.downloader_settings["output"].split("{", 1)[0]
+        if output_prefix.endswith(("/", os.sep)):
+            return Path(output_prefix)
+
+        return Path(output_prefix).parent
 
     def update_settings(self, settings: Any) -> DownloaderOptions:
         """
@@ -294,103 +365,63 @@ class Client:
 
         return new_settings
 
-    async def connect(self):
-        """
-        Called when a new client connects to the websocket.
-        """
 
-        # await self.websocket.accept()
+def run_with_timeout(func: Callable, *args: Any, timeout: float) -> Any:
+    """
+    Run a function and wait for its result, at most `timeout` seconds.
 
-        # Add the connection to the list of connections
-        if self.disconnect_timer and self.disconnect_timer.is_alive():
-            self.disconnect_timer.cancel()
-            self.disconnect_timer = None
-        app_state.clients[self.client_id] = self
-        app_state.logger.info("Client %s connected", self.client_id)
+    ### Arguments
+    - func: The function to run.
+    - args: The function's arguments.
+    - timeout: The number of seconds to wait.
 
-    async def disconnect(self):
-        """
-        Called when a client disconnects from the websocket.
-        """
+    ### Returns
+    - returns the function's result.
 
-        # If the disconnect timer is running, cancel it
-        if self.disconnect_timer and self.disconnect_timer.is_alive():
-            self.disconnect_timer.cancel()
+    ### Errors
+    - TimeoutError: if the function takes longer, it keeps running in the background.
+    """
 
-        # Schedule the disconnect now
-        app_state.logger.info(
-            "Client %s will disconnect in 15 seconds of inactivity", self.client_id
-        )
-        self.disconnect_timer = threading.Timer(15, self.disconnect_now)
-        self.disconnect_timer.start()
+    try:
+        return spotify_calls.submit(func, *args).result(timeout=timeout)
+    except FuturesTimeoutError as exception:
+        raise TimeoutError(
+            f"no answer from Spotify in {timeout} seconds"
+        ) from exception
 
-    def disconnect_now(self):
-        """
-        Disconnect the client.
-        """
-        # Remove the connection from the list of connections
-        if self.client_id in app_state.clients:
-            # app_state.clients.pop(client_id, None)
-            del app_state.clients[self.client_id]
-            app_state.logger.info("Client %s disconnected", self.client_id)
-        else:
-            app_state.logger.warning(
-                "Client %s not found on disconnect", self.client_id
-            )
-        self.disconnect_timer = None
 
-    async def send_update(self, update: Dict[str, Any]):
-        """
-        Send an update to the client.
+def get_client(client_id: str) -> Client:
+    """
+    Get a client, create it if it doesn't exist yet.
 
-        ### Arguments
-        - update: The update to send.
-        """
+    ### Arguments
+    - client_id: The client's ID.
 
-        # print(f"Sending update to {self.client_id}: {update}")
-        # await self.websocket.send_json(update)
-        # self.update_stack.append(update)
-        # if self.update_callback:
-        #     await self.update_callback(update)
+    ### Returns
+    - returns the client's state.
 
-    def song_update(self, progress_handler: SongTracker, message: str):
-        """
-        Called when a song updates.
+    ### Errors
+    - ValueError: if the client ID isn't valid.
+    """
 
-        ### Arguments
-        - progress_handler: The progress handler.
-        - message: The message to send.
-        """
+    # Client ids are used in session directory names, so keep them path-safe
+    if not CLIENT_ID_REGEX.match(client_id):
+        raise ValueError("Invalid client_id.")
 
-        update_message = {
-            "song": progress_handler.song.json,
-            "progress": progress_handler.progress,
-            "message": message,
-        }
+    # Forget clients that have been idle for a long time, so they don't
+    # keep their downloader in memory until the server stops
+    now = time.monotonic()
+    for other_id, other in list(app_state.clients.items()):
+        if now - other.last_seen > CLIENT_TIMEOUT and not other.active:
+            del app_state.clients[other_id]
 
-        asyncio.run_coroutine_threadsafe(
-            self.send_update(update_message), app_state.loop
-        )
+    if client_id not in app_state.clients:
+        app_state.clients[client_id] = Client(client_id)
 
-    @classmethod
-    def get_instance(cls, client_id: str) -> Optional["Client"]:
-        """
-        Get the WebSocket instance for a client.
+    client = app_state.clients[client_id]
+    client.last_seen = now
 
-        ### Arguments
-        - client_id: The client's ID.
-
-        ### Returns
-        - returns the WebSocket instance.
-        """
-
-        instance = app_state.clients.get(client_id)
-        if instance:
-            return instance
-
-        app_state.logger.error("Client %s not found", client_id)
-
-        return None
+    return client
 
 
 class ApplicationState:
@@ -398,8 +429,6 @@ class ApplicationState:
     Class that holds the application state.
     """
 
-    api: FastAPI
-    server: Server
     loop: asyncio.AbstractEventLoop
     web_settings: WebOptions
     downloader_settings: DownloaderOptions
@@ -408,38 +437,6 @@ class ApplicationState:
 
 
 app_state: ApplicationState = ApplicationState()
-
-
-def get_current_state() -> ApplicationState:
-    """
-    Get the current state of the application.
-
-    ### Returns
-    - returns the application state.
-    """
-
-    return app_state
-
-
-def get_client(client_id: Union[str, None] = Query(default=None)) -> Client:
-    """
-    Get the client's state.
-
-    ### Arguments
-    - client_id: The client's ID.
-
-    ### Returns
-    - returns the client's state.
-    """
-
-    if client_id is None:
-        raise HTTPException(status_code=400, detail="client_id is required")
-
-    instance = Client.get_instance(client_id)
-    if instance is None:
-        raise HTTPException(status_code=404, detail="client not found")
-
-    return instance
 
 
 def fix_mime_types():
@@ -468,7 +465,7 @@ def fix_mime_types():
 
 def validate_search_term(search_term: str) -> bool:
     """
-    Validate the search term to check if it is a valid Spotify URL.
+    Check if the search term is one or more Spotify links, separated by spaces.
 
     ### Arguments
     - search_term: The search term to validate.
@@ -478,9 +475,7 @@ def validate_search_term(search_term: str) -> bool:
     """
     search_term = re.sub(r"\/intl-\w+\/", "/", search_term)
 
-    return search_term != "" and (
-        "://open.spotify.com/track/" in search_term
-        or "://open.spotify.com/album/" in search_term
-        or "://open.spotify.com/playlist/" in search_term
-        or "://open.spotify.com/artist/" in search_term
+    return search_term != "" and all(
+        re.match(r"https?://open\.spotify\.com/(track|album|playlist|artist)/", link)
+        for link in search_term.split()
     )
