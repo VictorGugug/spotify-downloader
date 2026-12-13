@@ -177,3 +177,52 @@ def test_init_uses_official_client_for_official_api_only_options(monkeypatch, ca
     assert calls[0][0] == "official"
     assert SpotifyClient._use_official_api is True
     assert "Using the official Spotify Web API because" in caplog.text
+
+
+def test_query_hashes_are_shared(monkeypatch):
+    from spotapi.client import BaseClient
+
+    from spotdl.utils.spotify import _keep_query_hashes
+
+    monkeypatch.setattr(BaseClient, "raw_hashes", BaseClient.raw_hashes)
+
+    def fetch(self):
+        self.raw_hashes = "hashes"
+
+    first, second = BaseClient.__new__(BaseClient), BaseClient.__new__(BaseClient)
+    _keep_query_hashes(fetch)(first)
+
+    # A new client sees the hashes without downloading them again
+    assert second.raw_hashes == "hashes"
+
+
+def test_playlist_songs_keep_their_album():
+    from spotdl.utils.spotify import _keep_playlist_albums
+
+    track = {
+        "itemV2": {
+            "data": {
+                "albumOfTrack": {
+                    "uri": "spotify:album:abc",
+                    "name": "NITROUS",
+                    "artists": {"items": [{"profile": {"name": "Don Toliver"}}]},
+                    "date": {"isoString": "2026-12-04T00:00:00Z", "precision": "DAY"},
+                    "coverArt": {
+                        "sources": [{"url": "big", "width": 640, "height": 640}]
+                    },
+                }
+            }
+        }
+    }
+
+    album = _keep_playlist_albums(lambda _: {"track": {"album": {}}})(track)["track"][
+        "album"
+    ]
+
+    assert album == {
+        "id": "abc",
+        "name": "NITROUS",
+        "artists": [{"name": "Don Toliver"}],
+        "release_date": "2026-12-04",
+        "images": [{"url": "big", "width": 640, "height": 640}],
+    }
