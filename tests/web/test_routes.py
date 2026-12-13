@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from spotdl.types.song import Song
 from spotdl.utils import web as web_utils
 from spotdl.utils.web import app_state
-from spotdl.web import options, routes
+from spotdl.web import options, playlist, routes
 
 SONG_URL = "https://open.spotify.com/track/4vfN00PlILRXy5dcXHQE9M"
 
@@ -50,7 +51,9 @@ def post_job(http, environ=None, headers=None, **body):
     )
 
 
-@pytest.mark.parametrize("path", ["/", "/search?q=lil+wayne", "/downloads"])
+@pytest.mark.parametrize(
+    "path", ["/", "/search?q=lil+wayne", "/downloads", "/playlist", "/history"]
+)
 def test_pages(http, path):
     response = http.get(path)
 
@@ -85,6 +88,20 @@ def test_status_lists_downloads(http, client, tmp_path):
     assert 'data-count="0"' in empty and "No downloads yet" in empty
     assert 'data-count="1"' in menu and "My mix" in menu
     assert 'href="/downloads#job-job"' in menu
+
+
+def test_remove_finished_jobs(http, client):
+    for job_id, status in [("a", "Done"), ("b", "Error: x"), ("c", "Downloading")]:
+        client.jobs[job_id] = web_utils.Job(job_id, "browser", status=status)
+
+    http.post("/client/jobs/remove?client_id=test-client", json={"id": "a"})
+    assert list(client.jobs) == ["b", "c"]
+
+    menu = http.post("/client/jobs/remove?client_id=test-client", json={"id": None})
+    assert list(client.jobs) == ["c"] and 'data-count="1"' in menu.text
+
+    bad = http.post("/client/jobs/remove?client_id=test-client", json=["a"])
+    assert bad.status_code == 400
 
 
 def test_downloads_empty(http, client):
@@ -489,3 +506,203 @@ def test_cors_uses_server_port():
 
     assert allowed.headers["Access-Control-Allow-Origin"] == "http://localhost:9000"
     assert "Access-Control-Allow-Origin" not in other.headers
+
+
+OTHER_URL = "https://open.spotify.com/track/other"
+GONE_URL = "https://open.spotify.com/track/gone"
+
+
+@pytest.fixture()
+def playlist_folder(tmp_path, monkeypatch):
+    """A downloaded playlist: one song still in it, one removed from Spotify"""
+
+    for name in ("Song.mp3", "Gone.mp3", "Gone.lrc"):
+        (tmp_path / name).write_text("", "utf-8")
+    (tmp_path / "My mix.m3u8").write_text("", "utf-8")
+    (tmp_path / "mix.sync.spotdl").write_text(
+        json.dumps({"type": "sync", "query": [SONG_URL], "songs": []}), "utf-8"
+    )
+    songs = [song(SONG_URL), song(OTHER_URL)]
+    for item in songs:
+        item.json = {"url": item.url}
+    monkeypatch.setattr(playlist, "get_simple_songs", lambda links, *args: songs)
+    monkeypatch.setattr(
+        playlist,
+        "gather_known_songs",
+        lambda output, fmt: {
+            SONG_URL: [tmp_path / "Song.mp3"],
+            GONE_URL: [tmp_path / "Gone.mp3"],
+        },
+    )
+    return tmp_path
+
+
+def check_playlist(http, folder, link=""):
+    return http.post(
+        "/client/playlist/check?client_id=test-client",
+        json={"path": str(folder), "link": link, "settings": {}},
+    )
+
+
+def test_check_playlist_shows_the_changes(http, client, playlist_folder):
+    response = check_playlist(http, playlist_folder)
+
+    assert response.status_code == 200
+    for text in [
+        "Songs in the playlist: 2",
+        "Missing: 1",
+        "No longer in the playlist: 1",
+        "m3u file: My mix.m3u8",
+        "Sync file: mix.sync.spotdl",
+        "Gone.mp3",
+    ]:
+        assert text in response.text
+    # The link comes from the sync file
+    (check,) = client.checks.values()
+    assert check["links"] == [SONG_URL]
+    assert [item.url for item in check["missing"]] == [OTHER_URL]
+    # Nothing changes until the update is confirmed
+    assert (playlist_folder / "Gone.mp3").exists()
+
+
+@pytest.mark.parametrize("delete", [True, False])
+def test_update_playlist(http, client, playlist_folder, monkeypatch, delete):
+    started = []
+    monkeypatch.setattr(
+        type(client), "run_job", lambda self, *args: started.append(args)
+    )
+    check_playlist(http, playlist_folder)
+    (check_id,) = client.checks
+
+    response = http.post(
+        "/client/playlist/update?client_id=test-client",
+        json={"id": check_id, "delete": delete, "settings": {}},
+    )
+
+    assert response.status_code == 200
+    job, links, urls, settings = started[0]
+    assert job.mode == "folder" and job.folder == playlist_folder
+    # Only the missing song is downloaded, the m3u file lists the whole playlist
+    assert links == [SONG_URL] and urls == {OTHER_URL}
+    assert settings["m3u"] == "My mix.m3u8" and settings["overwrite"] == "skip"
+    assert [(item.url, path) for item, path in job.playlist] == [
+        (SONG_URL, str(playlist_folder / "Song.mp3")),
+        (OTHER_URL, None),
+    ]
+    assert (playlist_folder / "Gone.mp3").exists() is not delete
+    assert (playlist_folder / "Gone.lrc").exists() is not delete
+    assert (playlist_folder / "Song.mp3").exists()
+    sync_data = json.loads((playlist_folder / "mix.sync.spotdl").read_text("utf-8"))
+    assert sync_data["songs"] == [{"url": SONG_URL}, {"url": OTHER_URL}]
+    # A check is used once
+    assert client.checks == {}
+
+
+def test_playlist_errors(http, client, playlist_folder, tmp_path_factory):
+    empty = tmp_path_factory.mktemp("empty")
+    http.set_cookie("lang", "es")
+
+    no_link = check_playlist(http, empty)
+    remote = http.post(
+        "/client/playlist/check?client_id=test-client",
+        json={"path": str(playlist_folder)},
+        environ_base=REMOTE,
+    )
+    unknown = http.post(
+        "/client/playlist/update?client_id=test-client", json={"id": "nope"}
+    )
+
+    assert no_link.status_code == 400
+    assert "Pega el enlace de la playlist" in no_link.json["detail"]
+    assert remote.status_code == 403
+    assert unknown.status_code == 400
+    assert http.get("/playlist", environ_base=REMOTE).status_code == 200
+
+
+def test_playlist_never_deletes_outside_the_folder(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("playlist")
+    outside = tmp_path_factory.mktemp("other") / "Song.mp3"
+    outside.write_text("", "utf-8")
+    inside = folder / "Song.mp3"
+    inside.write_text("", "utf-8")
+
+    assert playlist.in_folder(inside, folder)
+    assert not playlist.in_folder(outside, folder)
+    assert not playlist.in_folder(
+        folder / ".." / outside.parent.name / "Song.mp3", folder
+    )
+
+
+def test_playlist_ignores_m3u_names_with_braces(http, client, playlist_folder):
+    (playlist_folder / "My mix.m3u8").rename(playlist_folder / "{list[0]!r}.m3u8")
+
+    check_playlist(http, playlist_folder)
+
+    (check,) = client.checks.values()
+    assert check["m3u"] == "My mix.m3u8"
+
+
+def test_playlist_with_nothing_missing(http, client, playlist_folder, monkeypatch):
+    only = song(SONG_URL)
+    only.json = {"url": SONG_URL}
+    monkeypatch.setattr(playlist, "get_simple_songs", lambda links, *args: [only])
+    written = []
+    monkeypatch.setattr(playlist, "write_m3u", lambda *args: written.append(args))
+
+    response = check_playlist(http, playlist_folder)
+    (check_id,) = client.checks
+    update = http.post(
+        "/client/playlist/update?client_id=test-client",
+        json={"id": check_id, "delete": True, "settings": {}},
+    )
+
+    # The file no longer in the playlist still needs the update button
+    assert "Confirm update" in response.text
+    assert update.status_code == 200 and update.json is None
+    assert not client.jobs and not (playlist_folder / "Gone.mp3").exists()
+    ((m3u_file, entries, folder),) = written
+    assert m3u_file == playlist_folder / "My mix.m3u8" and folder == playlist_folder
+    assert [(item.url, path) for item, path in entries] == [
+        (SONG_URL, str(playlist_folder / "Song.mp3"))
+    ]
+
+    # Checked again: nothing to change, no update button
+    (playlist_folder / "Gone.mp3").unlink(missing_ok=True)
+    monkeypatch.setattr(
+        playlist,
+        "gather_known_songs",
+        lambda output, fmt: {SONG_URL: [playlist_folder / "Song.mp3"]},
+    )
+    again = check_playlist(http, playlist_folder)
+    assert "This playlist is up to date" in again.text
+    assert "Confirm update" not in again.text
+
+
+def test_write_m3u_lists_the_files_in_order(tmp_path):
+    first, second, missing = (
+        Song.from_missing_data(
+            name=name,
+            artists=["Artist"],
+            artist="Artist",
+            album_artist="Artist",
+            duration=60,
+            url=f"https://open.spotify.com/track/{name}",
+        )
+        for name in ("One", "Two", "Three")
+    )
+    (tmp_path / "sub").mkdir()
+
+    web_utils.write_m3u(
+        tmp_path / "list.m3u8",
+        [
+            (second, str(tmp_path / "sub" / "b.mp3")),
+            (missing, None),
+            (first, str(tmp_path / "a.mp3")),
+        ],
+        tmp_path,
+    )
+
+    lines = (tmp_path / "list.m3u8").read_text("utf-8").splitlines()
+    assert lines[0] == "#EXTM3U"
+    assert lines[2::2] == [str(Path("sub") / "b.mp3"), "a.mp3"]
+    assert lines[1].startswith("#EXTINF:60,Artist - Two")
