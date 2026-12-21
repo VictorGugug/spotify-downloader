@@ -90,6 +90,20 @@ def test_status_lists_downloads(http, client, tmp_path):
     assert 'href="/downloads#job-job"' in menu
 
 
+def test_remove_finished_jobs(http, client):
+    for job_id, status in [("a", "Done"), ("b", "Error: x"), ("c", "Downloading")]:
+        client.jobs[job_id] = web_utils.Job(job_id, "browser", status=status)
+
+    http.post("/client/jobs/remove?client_id=test-client", json={"id": "a"})
+    assert list(client.jobs) == ["b", "c"]
+
+    menu = http.post("/client/jobs/remove?client_id=test-client", json={"id": None})
+    assert list(client.jobs) == ["c"] and 'data-count="1"' in menu.text
+
+    bad = http.post("/client/jobs/remove?client_id=test-client", json=["a"])
+    assert bad.status_code == 400
+
+
 def test_downloads_empty(http, client):
     response = http.get("/client/downloads?client_id=test-client")
 

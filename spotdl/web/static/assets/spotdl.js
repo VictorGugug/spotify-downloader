@@ -42,6 +42,19 @@ async function pollStatus() {
     setTimeout(pollStatus, 2000);
 }
 
+// Remove a finished download from the queue, or all of them; running ones stay
+async function removeJobs(id) {
+    if (!id && !confirm(t("js.queue_clear"))) return;
+    // The menu stays open while it has the focus, the clicked button goes away
+    document.getElementById("jobs-menu").parentElement.focus();
+    await replaceWith("jobs-menu", "/client/jobs/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id || null }),
+    });
+    document.getElementById("overall-completed-tasks").textContent = document.getElementById("jobs-menu").dataset.count;
+}
+
 // Refresh the queue until nothing is left to resolve or download
 let shownJob = false;
 async function pollDownloads() {
