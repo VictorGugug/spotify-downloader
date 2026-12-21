@@ -1,19 +1,50 @@
+import io
+import subprocess
 import time
+import zipfile
+from types import SimpleNamespace
 
 import pytest
 
 from spotdl.utils import web as web_utils
 from spotdl.utils.web import app_state
-from spotdl.web import routes
+from spotdl.web import options, routes
+
+SONG_URL = "https://open.spotify.com/track/4vfN00PlILRXy5dcXHQE9M"
+
+# A browser on another computer
+REMOTE = {"REMOTE_ADDR": "192.168.1.20"}
 
 
-def post_settings(http, form):
-    """Post the settings form, return the settings form sent back"""
+def song(url=SONG_URL):
+    return SimpleNamespace(
+        url=url,
+        name="Song",
+        artist="Artist",
+        artists=["Artist"],
+        album_name="Album",
+        cover_url=None,
+        explicit=False,
+        list_name="My mix",
+        display_name="Artist - Song",
+    )
 
-    response = http.post("/client/settings?client_id=test-client", data=form)
-    assert response.status_code == 200
 
-    return response.get_data(as_text=True)
+def post_job(http, environ=None, headers=None, **body):
+    """Start a download of one song, with the given changes to the request"""
+
+    return http.post(
+        "/client/jobs?client_id=test-client",
+        json={
+            "links": [SONG_URL],
+            "urls": [SONG_URL],
+            "settings": {},
+            "destination": {"mode": "browser"},
+            **body,
+        },
+        environ_base=environ or {},
+        headers=headers or {},
+    )
 
 
 @pytest.mark.parametrize("path", ["/", "/search?q=lil+wayne", "/downloads"])
@@ -58,59 +89,39 @@ def test_search_lists_songs(http, monkeypatch):
     assert 'id="search-list"' in response.text
 
 
-def test_search_links_are_queued_once(http, client, monkeypatch):
+def test_search_links_are_resolved_not_downloaded(http, client, monkeypatch):
     links = [
         "https://open.spotify.com/track/4vfN00PlILRXy5dcXHQE9M",
         "https://open.spotify.com/album/4yP0hdKOZPNshxUOjY0cZj",
     ]
     resolved = []
     monkeypatch.setattr(
-        type(client), "download", lambda self, links: resolved.append(links)
+        type(client), "find_songs", lambda self, links: resolved.append(links)
     )
 
+    query = {"client_id": "test-client", "q": " ".join(links)}
+    assert http.get("/search", query_string=query).status_code == 200
     for _ in range(2):
-        response = http.get(
-            "/search", query_string={"client_id": "test-client", "q": " ".join(links)}
-        )
-        assert response.status_code == 302
-        assert response.headers["Location"] == "/downloads"
+        response = http.get("/client/search", query_string=query)
+        assert "Loading" in response.text
+        assert 'data-active="true"' in response.text
 
     # The second search finds the links still resolving and skips them
     assert resolved == [links]
-    assert client.resolving == {link: "Resolving" for link in links}
+    assert not client.jobs
 
 
-def test_resolved_songs_are_not_queued_twice(client, monkeypatch):
-    song = type("Song", (), {"url": "https://open.spotify.com/track/a"})
-    monkeypatch.setattr(web_utils, "get_simple_songs", lambda links: [song, song])
-    queued = []
-    monkeypatch.setattr(
-        web_utils.asyncio,
-        "run_coroutine_threadsafe",
-        lambda coro, loop: queued.append(coro),
+def test_resolved_songs_are_listed_ticked(http, client):
+    link = "https://open.spotify.com/playlist/x"
+    client.results[link] = {"status": "Ready", "title": "My mix", "songs": [song()]}
+
+    response = http.get(
+        "/client/search", query_string={"client_id": "test-client", "q": link}
     )
-    monkeypatch.setattr(type(client), "download_song", lambda self, song: song)
 
-    client.download(["link", "other link"])
-    client.download(["link"])
-
-    assert queued == [song]
-    assert client.resolving == {}
-    # The song shows in the queue before its download starts
-    assert client.songs[song.url].message == "Queued"
-    assert client.active
-
-
-def test_resolve_error_is_shown(http, client, monkeypatch):
-    def fail(links):
-        raise ValueError("no such playlist")
-
-    monkeypatch.setattr(web_utils, "get_simple_songs", fail)
-
-    client.download(["https://open.spotify.com/playlist/x"])
-    response = http.get("/client/downloads?client_id=test-client")
-
-    assert "Error: could not load this link" in response.text
+    assert "My mix" in response.text
+    assert f'value="{SONG_URL}"' in response.text
+    assert f'data-link="{link}" checked' in response.text
     assert 'data-active="false"' in response.text
 
 
@@ -121,6 +132,21 @@ def test_empty_search_finds_nothing(http, monkeypatch, query):
     response = http.get(f"/client/search?{query}")
 
     assert response.status_code == 200 and "No songs found." in response.text
+
+
+def test_resolve_error_is_shown(client, monkeypatch):
+    def resolve(links):
+        if links == ["bad"]:
+            raise KeyError("uri")
+        return [song()]
+
+    monkeypatch.setattr(web_utils, "get_simple_songs", resolve)
+
+    client.find_songs(["bad", "good"])
+
+    assert client.results["bad"]["status"] == "Error"
+    assert client.results["good"]["status"] == "Ready"
+    assert client.results["good"]["title"] == "My mix"
 
 
 def test_search_error_is_shown(http, monkeypatch):
@@ -134,80 +160,186 @@ def test_search_error_is_shown(http, monkeypatch):
     assert "Search failed: spotify is down" in response.text
 
 
-def test_other_websites_cant_queue_songs(http, client, monkeypatch):
-    queued = []
-    monkeypatch.setattr(
-        type(client), "enqueue", lambda self, links: queued.extend(links)
-    )
-    link = "https://open.spotify.com/track/a"
-    other_site = {"Sec-Fetch-Site": "cross-site"}
-
-    button = http.post(
-        "/client/download?client_id=test-client",
-        data={"url": link},
-        headers=other_site,
-    )
-    page = http.get(
-        "/search",
-        query_string={"client_id": "test-client", "q": link},
-        headers=other_site,
-    )
-
-    assert button.status_code == 403
-    assert page.status_code == 200 and queued == []
-
-
-def test_download_button_queues_song(http, client, monkeypatch):
-    queued = []
-    monkeypatch.setattr(
-        type(client), "enqueue", lambda self, links: queued.extend(links)
-    )
-
+def test_other_websites_cant_start_downloads(http, client):
     response = http.post(
-        "/client/download?client_id=test-client",
-        data={"url": "https://open.spotify.com/track/a"},
+        "/client/jobs?client_id=test-client",
+        json={"links": ["https://open.spotify.com/track/a"], "destination": {}},
+        headers={"Sec-Fetch-Site": "cross-site"},
     )
 
-    assert response.status_code == 204
-    assert queued == ["https://open.spotify.com/track/a"]
+    assert response.status_code == 403 and client.jobs == {}
 
 
-def test_enqueue_ignores_other_links(client, monkeypatch):
-    monkeypatch.setattr(type(client), "download", lambda self, links: None)
+def test_resolve_ignores_other_links(client, monkeypatch):
+    monkeypatch.setattr(type(client), "find_songs", lambda self, links: None)
 
-    client.enqueue(["C:/music/songs.spotdl", "http://evil.test/x"])
+    client.resolve(["C:/music/songs.spotdl", "http://evil.test/x"])
 
-    assert client.resolving == {}
-
-
-def test_get_settings_selects_format(http, client):
-    client.downloader_settings["format"] = "flac"
-
-    response = http.get("/client/settings?client_id=test-client")
-
-    assert '<option value="flac" selected>' in response.text
+    assert client.results == {}
 
 
-def test_post_settings_applies(http, client):
-    response = post_settings(
-        http,
-        {"audio_providers": ["youtube"], "lyrics_providers": [], "format": "flac"},
+def test_options_only_offer_safe_settings(http, client):
+    local = http.get("/client/options?client_id=test-client").text
+    remote = http.get("/client/options?client_id=test-client", environ_base=REMOTE).text
+
+    assert "Folder on this computer" in local
+    assert "Folder on this computer" not in remote
+    assert '<option value="mp3" selected>' in remote
+    for flag in [
+        "--yt-dlp-args",
+        "--ffmpeg-args",
+        "--proxy",
+    ]:
+        assert flag not in local
+    assert "--m3u" in local and "--genius-access-token" in local
+
+
+def test_start_job(http, client, monkeypatch):
+    started = []
+    monkeypatch.setattr(
+        type(client), "run_job", lambda self, *args: started.append(args)
     )
 
-    assert "Changes saved" in response
-    assert client.downloader_settings["format"] == "flac"
-    assert client.downloader_settings["audio_providers"] == ["youtube"]
-    # The downloader is re-initialized with the new settings
-    assert client.downloader.settings["format"] == "flac"
+    response = post_job(http, settings={"format": "flac", "threads": 2})
+
+    assert response.status_code == 200
+    job, links, urls, settings = started[0]
+    assert client.jobs[response.get_json()] is job
+    assert job.mode == "browser" and links == [SONG_URL] and urls == {SONG_URL}
+    assert settings["format"] == "flac" and settings["threads"] == 2
 
 
-def test_post_settings_rejects_invalid(http, client):
-    original = dict(client.downloader_settings)
+@pytest.mark.parametrize("name", ["songs.m3u8", "{list}.m3u8", "lists/{list[0]}.m3u8"])
+def test_m3u_names_with_lists_are_allowed(name):
+    assert options.job_settings({"m3u": name})["m3u"] == name
 
-    response = post_settings(http, {"audio_providers": ["evil"], "format": "exe"})
 
-    assert "Error! Unable to save settings" in response
-    assert client.downloader_settings == original
+@pytest.mark.parametrize(
+    "body, environ, status",
+    [
+        ({"settings": {"format": "exe"}}, {}, 400),
+        ({"settings": {"threads": "4"}}, {}, 400),
+        ({"settings": {"output": "../{title}.{output-ext}"}}, {}, 400),
+        ({"settings": {"output": "C:/{title}.{output-ext}"}}, {}, 400),
+        ({"settings": {"yt_dlp_args": "--exec calc"}}, {}, 400),
+        # A playlist named ".." would move the file out of the folder
+        ({"settings": {"m3u": "{list}/songs.m3u8"}}, {}, 400),
+        ({"settings": {"m3u": "{list.__class__}.m3u8"}}, {}, 400),
+        ({"settings": {"archive": "{list}.txt"}}, {}, 400),
+        ({"destination": {"mode": "folder", "path": "/"}}, REMOTE, 403),
+        ({"destination": {"mode": "folder", "path": "relative"}}, {}, 400),
+        ({"destination": {}}, {}, 400),
+        ({"links": ["http://evil.test/x"]}, {}, 400),
+    ],
+)
+def test_invalid_jobs_are_rejected(http, client, monkeypatch, body, environ, status):
+    monkeypatch.setattr(type(client), "run_job", lambda self, *args: None)
+
+    assert post_job(http, environ=environ, **body).status_code == status
+    assert not client.jobs
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Host": "evil.test:8800"},
+        {"X-Forwarded-For": "203.0.113.5"},
+        {"Forwarded": "for=x"},
+    ],
+)
+def test_rebound_or_proxied_requests_are_not_local(http, client, headers):
+    response = post_job(
+        http, destination={"mode": "folder", "path": "/"}, headers=headers
+    )
+
+    assert response.status_code == 403
+    assert http.get("/client/folders", headers=headers).status_code == 403
+
+
+def test_run_job_downloads_to_subfolder(client, tmp_path, monkeypatch):
+    found = song()
+    monkeypatch.setattr(
+        web_utils, "get_simple_songs", lambda *args: [found, song("other")]
+    )
+    downloaded = []
+
+    class FakeDownloader:
+        def __init__(self, settings):
+            self.settings = settings
+
+        def download_multiple_songs(self, songs):
+            downloaded.extend(songs)
+            return [(item, tmp_path / "My mix" / "a.mp3") for item in songs]
+
+    monkeypatch.setattr(
+        type(client),
+        "create_downloader",
+        lambda self, settings, songs, loop: FakeDownloader(settings),
+    )
+    job = web_utils.Job("job", "folder", folder=tmp_path, subfolder=True)
+
+    client.run_job(job, [SONG_URL], {SONG_URL}, options.job_settings({}))
+
+    assert downloaded == [found]
+    assert job.status == "Done" and job.title == "My mix"
+    assert job.folder == tmp_path / "My mix"
+    assert job.songs[SONG_URL].path == str(tmp_path / "My mix" / "a.mp3")
+    assert job.relative(job.songs[SONG_URL].path) == "a.mp3"
+
+
+def test_job_zip(http, client, tmp_path):
+    (tmp_path / "Artist").mkdir()
+    (tmp_path / "Artist" / "a.mp3").write_bytes(b"audio")
+    job = web_utils.Job("job", "browser", title="My mix", folder=tmp_path)
+    job.songs[SONG_URL] = web_utils.ClientSongDownload(
+        song(), 100, "Done", str(tmp_path / "Artist" / "a.mp3")
+    )
+    client.jobs[job.id] = job
+
+    response = http.get("/client/jobs/job/zip?client_id=test-client")
+
+    assert 'filename="My mix.zip"' in response.headers["Content-Disposition"]
+    with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+        assert archive.read("Artist/a.mp3") == b"audio"
+    assert http.get("/client/jobs/nope/zip?client_id=test-client").status_code == 404
+
+
+def test_folders(http, tmp_path):
+    (tmp_path / "music").mkdir()
+    (tmp_path / ".hidden").mkdir()
+
+    listed = http.get(
+        "/client/folders", query_string={"path": str(tmp_path)}
+    ).get_json()
+    created = http.post(
+        "/client/folders", json={"path": str(tmp_path), "name": "new"}
+    ).get_json()
+
+    assert listed["folders"] == ["music"]
+    assert listed["parent"] == str(tmp_path.parent)
+    assert (tmp_path / "new").is_dir() and created["path"] == str(tmp_path / "new")
+    for name in ["../up", "a/b", "..", ""]:
+        response = http.post(
+            "/client/folders", json={"path": str(tmp_path), "name": name}
+        )
+        assert response.status_code == 400
+    assert http.get("/client/folders", environ_base=REMOTE).status_code == 403
+
+
+def test_pick_folder(http, monkeypatch, tmp_path):
+    started = []
+
+    def window(command, **kwargs):
+        started.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, f"{tmp_path}\n")
+
+    monkeypatch.setattr(routes.subprocess, "run", window)
+
+    picked = http.post("/client/folders/pick", json={"path": "/start"})
+    remote = http.post("/client/folders/pick", environ_base=REMOTE)
+
+    assert picked.get_json() == {"path": str(tmp_path)} and started == ["/start"]
+    assert remote.status_code == 403 and len(started) == 1
 
 
 def test_song_url_is_escaped(http, monkeypatch):
@@ -234,19 +366,6 @@ def test_slow_search_times_out(http, monkeypatch):
     assert "Search failed: no answer from Spotify" in response.text
 
 
-def test_bad_link_does_not_stop_others(client, monkeypatch):
-    def resolve(links):
-        if links == ["bad"]:
-            raise KeyError("uri")
-        return []
-
-    monkeypatch.setattr(web_utils, "get_simple_songs", resolve)
-
-    client.download(["bad", "good"])
-
-    assert client.resolving == {"bad": "Error: could not load this link"}
-
-
 def test_idle_clients_are_forgotten(client):
     client.last_seen -= web_utils.CLIENT_TIMEOUT + 1
 
@@ -258,7 +377,7 @@ def test_idle_clients_are_forgotten(client):
 
 def test_busy_idle_clients_are_kept(client):
     client.last_seen -= web_utils.CLIENT_TIMEOUT + 1
-    client.resolving["https://open.spotify.com/track/a"] = "Resolving"
+    client.results["https://open.spotify.com/track/a"] = {"status": "Resolving"}
 
     web_utils.get_client("other-client")
 
