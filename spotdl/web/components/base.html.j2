@@ -1,6 +1,6 @@
 {% from "icons.html.j2" import icon %}
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="{{ lang }}" data-theme="light">
 
 <head>
     <title>SpotDL</title>
@@ -9,6 +9,7 @@
     <link href="/assets/daisyui@5.css" rel="stylesheet" type="text/css" />
     <link href="/assets/themes.css" rel="stylesheet" type="text/css" />
     <script src="/assets/tailwindcss/browser@4.js"></script>
+    <script>const TEXTS = {{ js_texts|tojson }};</script>
     <script src="/assets/spotdl.js"></script>
 </head>
 
@@ -21,20 +22,26 @@
             </a>
             <form class="flex order-last w-full sm:order-none sm:w-96 px-2 mx-2 navbar-center space-x-4" action="/search">
                 <div class="flex flex-row items-center space-x-4 w-full">
-                    <input id="search-input" type="text" name="q" required placeholder="All Eyes On Me - Bo Burnham"
+                    <input id="search-input" type="text" name="q" required placeholder="All Eyes On Me - Bo Burnham" aria-label="{{ t('nav.search') }}"
                         class="input input-bordered w-full text-base-content">
-                    <button class="btn btn-circle btn-primary">{{ icon("search") }}</button>
+                    <button class="btn btn-circle btn-primary" title="{{ t('nav.search') }}">{{ icon("search") }}</button>
                 </div>
             </form>
             <div class="navbar-end flex-1 sm:flex-initial sm:w-1/2">
-                <div id="status" class="btn btn-ghost btn-circle m-2" onclick="window.location.reload()">
+                <select class="select select-sm w-auto text-base-content" aria-label="{{ t('nav.language') }}"
+                    onchange="setLanguage(this.value)">
+                    {% for code in languages %}
+                    <option value="{{ code }}" {{ "selected" if code == lang }}>{{ t("language." ~ code) }}</option>
+                    {% endfor %}
+                </select>
+                <div id="status" class="btn btn-ghost btn-circle m-2" title="{{ t('nav.status') }}" onclick="window.location.reload()">
                     {{ icon("disconnect") }}
                 </div>
                 <div class="mx-2 indicator">
                     <div class="indicator-item indicator-top indicator-end badge badge-secondary">
                         <p id="overall-completed-tasks">0</p>
                     </div>
-                    <a class="btn btn-circle" href="/downloads">{{ icon("download-cloud") }}</a>
+                    <a class="btn btn-circle" href="/downloads" title="{{ t('nav.downloads') }}">{{ icon("download-cloud") }}</a>
                 </div>
             </div>
         </div>
@@ -47,10 +54,10 @@
         <footer class="p-10 footer bg-neutral text-neutral-content">
             <div>
                 <img src="/assets/spotdl.svg" width="50" height="50" />
-                <p>spotDL v{{ __version__ }}<br />Open Source Music Downloader</p>
+                <p>spotDL v{{ __version__ }}<br />{{ t("footer.tagline") }}</p>
             </div>
             <div>
-                <span class="footer-title">Social</span>
+                <span class="footer-title">{{ t("footer.social") }}</span>
                 <div class="grid grid-flow-col gap-4">
                     <a href="https://github.com/spotDL" target="_blank">
                         <svg width="24" height="24" viewBox="0 0 24 24" class="fill-current">

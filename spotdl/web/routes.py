@@ -4,6 +4,7 @@ Module which contains the web UI pages and the API.
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import string
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -39,6 +41,84 @@ from spotdl.web.options import job_settings, option_sections
 __all__ = ["router"]
 
 router = Blueprint("routes", __name__)
+
+# Every text of the web UI, one JSON file per language, English is the default
+# and fills the texts another language leaves empty
+LOCALES = Path(__file__).parent / "locales"
+LANGUAGES = ("en", "es")
+
+
+@lru_cache(maxsize=None)
+def locale_texts(code: str) -> Dict[str, str]:
+    """
+    Get the texts of a language.
+
+    ### Arguments
+    - code: One of LANGUAGES.
+
+    ### Returns
+    - returns the texts by key, with English for the ones left empty.
+    """
+
+    english = json.loads((LOCALES / "en.json").read_text(encoding="utf-8"))
+    texts = json.loads((LOCALES / f"{code}.json").read_text(encoding="utf-8"))
+    return {**english, **{key: text for key, text in texts.items() if text}}
+
+
+def language() -> str:
+    """
+    Get the language the client chose with the `lang` cookie, English by default.
+    """
+
+    chosen = request.cookies.get("lang")
+    return chosen if chosen in LANGUAGES else "en"
+
+
+def translate(key: str, default: str = "", **values: Any) -> str:
+    """
+    Get a text in the client's language.
+
+    ### Arguments
+    - key: The text's key.
+    - default: Shown when the text is empty or missing, the key if this is empty.
+    - values: Values for the text's {placeholders}.
+
+    ### Returns
+    - returns the text.
+    """
+
+    found = locale_texts(language()).get(key) or default or key
+    return found.format(**values) if values else found
+
+
+def failure(error: Any, status: int = 400):
+    """
+    Answer with an error in the client's language.
+
+    ### Arguments
+    - error: A text key, or a ValueError with a key and its values.
+    - status: The HTTP status.
+    """
+
+    key, values = (*error.args, {})[:2] if isinstance(error, Exception) else (error, {})
+    return jsonify(detail=translate(str(key), **values)), status
+
+
+@router.app_context_processor
+def add_texts() -> Dict[str, Any]:
+    """
+    Give the templates the texts in the client's language.
+    """
+
+    texts = locale_texts(language())
+    return {
+        "t": translate,
+        "lang": language(),
+        "languages": LANGUAGES,
+        "js_texts": {
+            key: value for key, value in texts.items() if key.startswith("js.")
+        },
+    }
 
 
 def current_client() -> Client:
@@ -300,10 +380,10 @@ def client_jobs():
 
     data = request.get_json()
     if not isinstance(data, dict) or not isinstance(data.get("destination"), dict):
-        return jsonify(detail="Invalid download"), 400
+        return failure("error.invalid")
 
     if data["destination"].get("mode") == "folder" and not is_local():
-        return jsonify(detail="Folders can only be chosen on this computer"), 403
+        return failure("error.local_only", 403)
 
     try:
         job = current_client().start_job(
@@ -314,7 +394,7 @@ def client_jobs():
             data.get("cookies"),
         )
     except ValueError as exception:
-        return jsonify(detail=str(exception)), 400
+        return failure(exception)
 
     return jsonify(job.id)
 
@@ -371,25 +451,25 @@ def client_folders():
     """
 
     if not is_local():
-        return jsonify(detail="Folders can only be chosen on this computer"), 403
+        return failure("error.local_only", 403)
 
     if request.method == "POST":
         data = request.get_json()
         name = str(data.get("name", "")).strip() if isinstance(data, dict) else ""
         parent = Path(str(data.get("path", ""))) if name else Path()
         if not parent.is_absolute() or name in (".", "..") or Path(name).name != name:
-            return jsonify(detail="Invalid folder name"), 400
+            return failure("error.folder_name")
 
         try:
             (parent / name).mkdir(exist_ok=True)
         except OSError as exception:
-            return jsonify(detail=str(exception)), 400
+            return failure(str(exception))
 
         return jsonify(path=str(parent / name))
 
     folder = Path(request.args.get("path") or Path.home())
     if not folder.is_absolute() or not folder.is_dir():
-        return jsonify(detail="Folder not found"), 404
+        return failure("error.folder", 404)
 
     try:
         folders = sorted(
@@ -428,7 +508,7 @@ def pick_folder():
     """
 
     if not is_local():
-        return jsonify(detail="Folders can only be chosen on this computer"), 403
+        return failure("error.local_only", 403)
 
     data = request.get_json(silent=True)
     start = str(data.get("path") or "") if isinstance(data, dict) else ""
@@ -440,7 +520,7 @@ def pick_folder():
         check=False,
     )
     if picked.returncode != 0:
-        return jsonify(detail="This computer can't open a folder window"), 501
+        return failure("error.folder_window", 501)
 
     path = picked.stdout.strip()
     return jsonify(path=str(Path(path)) if path else "")

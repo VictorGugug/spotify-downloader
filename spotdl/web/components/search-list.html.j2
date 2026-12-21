@@ -2,7 +2,7 @@
 <div id="search-list" class="block w-full" data-active="{{ active|tojson }}">
     {% if error or not groups %}
     <div class="alert {{ 'alert-error' if error else 'alert-info' }} shadow-lg m-2">
-        <span>{{ "Search failed: %s" % error if error else "No songs found." }}</span>
+        <span>{{ t("search.failed", error=error) if error else t("search.empty") }}</span>
     </div>
     {% endif %}
     {% for group in groups %}
@@ -11,16 +11,16 @@
             {% if group.status == "Resolving" %}
             <div class="alert alert-info">
                 <span class="loading loading-spinner"></span>
-                <span class="break-all">Loading {{ group.link }}</span>
+                <span class="break-all">{{ t("search.resolving", link=group.link) }}</span>
             </div>
             {% elif group.status == "Error" %}
-            <div class="alert alert-error"><span class="break-all">Could not load this link: {{ group.link }}</span></div>
+            <div class="alert alert-error"><span class="break-all">{{ t("search.link_error", link=group.link) }}</span></div>
             {% else %}
             <label class="flex items-center gap-3 cursor-pointer">
                 <input type="checkbox" class="checkbox" data-group {{ "checked" if group.selected }}
                     onchange="selectGroup(this)" />
-                <span class="card-title flex-1">{{ group.title }}</span>
-                <span class="badge">{{ group.songs|length }} songs</span>
+                <span class="card-title flex-1">{{ group.title or t("search.songs", count=group.songs|length) }}</span>
+                <span class="badge">{{ t("search.songs", count=group.songs|length) }}</span>
             </label>
             {% for song in group.songs %}
             <label class="flex items-center gap-3 py-1 cursor-pointer">
@@ -35,13 +35,13 @@
                 <div class="flex-1 min-w-0">
                     <div class="font-semibold truncate">
                         {{ song.name }}
-                        {% if song.explicit %}<span class="badge badge-sm badge-error">Explicit</span>{% endif %}
+                        {% if song.explicit %}<span class="badge badge-sm badge-error">{{ t("search.explicit") }}</span>{% endif %}
                     </div>
                     <div class="text-sm opacity-70 truncate">
                         {{ song.artists|join(", ") }}{% if song.album_name %} &#8226; {{ song.album_name }}{% endif %}
                     </div>
                 </div>
-                <a class="btn btn-ghost btn-square btn-sm" href="{{ song.url }}" target="_blank">{{ icon("link") }}</a>
+                <a class="btn btn-ghost btn-square btn-sm" href="{{ song.url }}" target="_blank" title="{{ t('search.open') }}">{{ icon("link") }}</a>
             </label>
             {% endfor %}
             {% endif %}

@@ -1,3 +1,15 @@
+// TEXTS
+
+// TEXTS comes from the page, in the language the user chose
+function t(key, values = {}) {
+    return (TEXTS[key] || key).replace(/\{(\w+)\}/g, (all, name) => values[name] ?? all);
+}
+
+function setLanguage(language) {
+    document.cookie = `lang=${language}; path=/; max-age=31536000; samesite=lax`;
+    window.location.reload();
+}
+
 const placeholders = [
     "All Eyes On Me - Bo Burnham",
     "https://open.spotify.com/track/4vfN00PlILRXy5dcXHQE9M?si=e4d9e7c044dd4a8f",
@@ -179,7 +191,7 @@ function showDestination() {
 
 function refreshPresets() {
     const select = document.getElementById("preset-select");
-    select.replaceChildren(new Option("Presets", ""));
+    select.replaceChildren(new Option(t("js.presets"), ""));
     for (const name of Object.keys(store.get("presets", {}))) select.add(new Option(name, name));
 }
 
@@ -191,7 +203,7 @@ function withoutSecrets({ settings, destination }) {
 }
 
 function savePreset() {
-    const name = prompt("Preset name");
+    const name = prompt(t("js.preset_name"));
     if (!name) return;
     const presets = store.get("presets", {});
     presets[name] = withoutSecrets(readOptions());
@@ -211,7 +223,7 @@ function loadPreset(name) {
 function deletePreset() {
     const select = document.getElementById("preset-select");
     const presets = store.get("presets", {});
-    if (!select.value || !confirm(`Delete the preset "${select.value}"?`)) return;
+    if (!select.value || !confirm(t("js.delete_preset", { name: select.value }))) return;
     delete presets[select.value];
     store.set("presets", presets);
     refreshPresets();
@@ -310,27 +322,27 @@ function confirmDownload() {
     const titles = [...document.querySelectorAll("[data-group]")]
         .filter((group) => group.checked || group.indeterminate)
         .map((group) => group.closest("label").querySelector(".card-title").textContent);
-    const subfolder = destination.subfolder ? " / (playlist or album name)" : "";
+    const subfolder = destination.subfolder ? " / " + t("js.subfolder") : "";
     const where = {
-        browser: count > 1 ? "A .zip in your browser's download folder" : "Your browser's download folder",
+        browser: t(count > 1 ? "js.browser_zip" : "js.browser_file"),
         picker: pickedFolder ? pickedFolder.name + subfolder : null,
         folder: destination.path ? destination.path + subfolder : null,
     }[destination.mode];
     const error =
-        (!count && "Choose the songs to download.") ||
-        (!destination.mode && "Choose where to save the songs in the options.") ||
-        (!where && "Choose a folder in the options.") ||
+        (!count && t("js.no_songs")) ||
+        (!destination.mode && t("js.no_mode")) ||
+        (!where && t("js.no_folder")) ||
         "";
 
     const summary = document.getElementById("confirm-summary");
     summary.replaceChildren(
         ...[
-            ["Songs", count],
-            ["From", titles.join(", ")],
-            ["Format", `${settings.format} (${settings.bitrate})`],
-            ["Audio providers", settings.audio_providers.join(", ")],
-            ["Lyrics providers", settings.lyrics_providers.join(", ")],
-            ["Save to", where ?? "-"],
+            [t("js.summary_songs"), count],
+            [t("js.summary_from"), titles.join(", ")],
+            [t("js.summary_format"), `${settings.format} (${settings.bitrate})`],
+            [t("js.summary_audio"), settings.audio_providers.join(", ")],
+            [t("js.summary_lyrics"), settings.lyrics_providers.join(", ")],
+            [t("js.summary_where"), where ?? "-"],
         ].map(([label, value]) => {
             const item = document.createElement("li");
             item.innerHTML = "<b></b> ";

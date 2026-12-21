@@ -6,38 +6,38 @@
     <span id="search-list" class="hero-content">
         <button class="btn btn-sm btn-ghost">
             <span class="loading loading-spinner"></span>
-            LOADING
+            {{ t("search.loading") }}
         </button>
     </span>
 </div>
 
 <div class="sticky bottom-0 z-10 m-2 p-3 flex items-center gap-3 rounded-box shadow-lg bg-neutral text-neutral-content">
-    <span class="flex-1"><b id="selected-count">0</b> songs selected</span>
-    <button class="btn btn-circle" title="Download options" onclick="options_modal.showModal()">{{ icon("settings") }}</button>
-    <button class="btn btn-primary" onclick="confirmDownload()">{{ icon("download") }} Download</button>
+    <span class="flex-1"><b id="selected-count">0</b> {{ t("search.selected") }}</span>
+    <button class="btn btn-circle" title="{{ t('options.title') }}" onclick="options_modal.showModal()">{{ icon("settings") }}</button>
+    <button class="btn btn-primary" onclick="confirmDownload()">{{ icon("download") }} {{ t("search.download") }}</button>
 </div>
 
 <dialog id="options_modal" class="modal">
     <div id="download-options"></div>
     <form method="dialog" class="modal-backdrop">
-        <button>close</button>
+        <button>{{ t("common.close") }}</button>
     </form>
 </dialog>
 
 <dialog id="confirm_modal" class="modal">
     <div class="modal-box">
-        <h3 class="font-bold text-lg">Download these songs?</h3>
+        <h3 class="font-bold text-lg">{{ t("confirm.title") }}</h3>
         <ul id="confirm-summary" class="my-4 space-y-1"></ul>
         <p id="confirm-error" class="text-error"></p>
         <div class="modal-action flex-wrap">
             <button class="btn" onclick="confirm_modal.close(); options_modal.showModal()">
-                {{ icon("settings") }} Configure
+                {{ icon("settings") }} {{ t("confirm.configure") }}
             </button>
-            <button id="confirm-button" class="btn btn-primary" onclick="startDownload()">Confirm download</button>
+            <button id="confirm-button" class="btn btn-primary" onclick="startDownload()">{{ t("confirm.start") }}</button>
         </div>
     </div>
     <form method="dialog" class="modal-backdrop">
-        <button>close</button>
+        <button>{{ t("common.close") }}</button>
     </form>
 </dialog>
 <script>
