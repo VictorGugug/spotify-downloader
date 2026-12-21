@@ -52,7 +52,7 @@ def post_job(http, environ=None, headers=None, **body):
 
 
 @pytest.mark.parametrize(
-    "path", ["/", "/search?q=lil+wayne", "/downloads", "/playlist"]
+    "path", ["/", "/search?q=lil+wayne", "/downloads", "/playlist", "/history"]
 )
 def test_pages(http, path):
     response = http.get(path)
