@@ -74,8 +74,17 @@ def test_assets(http):
     assert http.get("/assets/spotdl.js").status_code == 200
 
 
-def test_status_counts_queue(http, client):
-    assert http.get("/client/status?client_id=test-client").text == "0"
+def test_status_lists_downloads(http, client, tmp_path):
+    empty = http.get("/client/status?client_id=test-client").text
+    client.jobs["job"] = web_utils.Job(
+        "job", "folder", title="My mix", status="Downloading", folder=tmp_path
+    )
+
+    menu = http.get("/client/status?client_id=test-client").text
+
+    assert 'data-count="0"' in empty and "No downloads yet" in empty
+    assert 'data-count="1"' in menu and "My mix" in menu
+    assert 'href="/downloads#job-job"' in menu
 
 
 def test_downloads_empty(http, client):

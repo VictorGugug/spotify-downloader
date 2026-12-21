@@ -31,9 +31,9 @@ async function pollStatus() {
     const status = document.getElementById("status");
     try {
         if (!document.hidden) {
-            const response = await fetch("/client/status");
-            if (!response.ok) throw new Error(response.statusText);
-            document.getElementById("overall-completed-tasks").textContent = await response.text();
+            await replaceWith("jobs-menu", "/client/status");
+            const count = document.getElementById("jobs-menu").dataset.count;
+            document.getElementById("overall-completed-tasks").textContent = count;
         }
         status.style.display = "none";
     } catch {
@@ -43,10 +43,16 @@ async function pollStatus() {
 }
 
 // Refresh the queue until nothing is left to resolve or download
+let shownJob = false;
 async function pollDownloads() {
     try {
         await replaceWith("download-list", "/client/downloads");
         await deliverFiles();
+        // Coming from the downloads menu: show the chosen download once
+        if (!shownJob && location.hash) {
+            shownJob = true;
+            document.getElementById(location.hash.slice(1))?.scrollIntoView();
+        }
     } catch {}
     if (document.getElementById("download-list").dataset.active !== "false") {
         setTimeout(pollDownloads, 1000);

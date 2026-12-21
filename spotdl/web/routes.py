@@ -314,10 +314,12 @@ def is_local() -> bool:
 @router.get("/client/status")
 def client_status():
     """
-    Get the number of songs in the client's downloads.
+    Show the client's downloads in the menu of the top bar.
     """
 
-    return str(sum(len(job.songs) for job in current_client().jobs.values()))
+    return render_template(
+        "jobs-menu.html.j2", jobs=list(current_client().jobs.values())[::-1]
+    )
 
 
 @router.get("/client/search")
