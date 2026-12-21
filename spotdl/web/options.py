@@ -134,7 +134,6 @@ def job_settings(sent: Any) -> DownloaderOptions:
     if not isinstance(sent, dict):
         raise ValueError("Settings must be an object")
 
-    allowed = set(WEB_OPTION_KEYS)
     actions = {
         action.dest: action
         for action in create_parser()._actions  # pylint: disable=protected-access
@@ -143,7 +142,7 @@ def job_settings(sent: Any) -> DownloaderOptions:
     settings: Dict[str, Any] = dict(app_state.downloader_settings)
     settings["output"] = relative_output(settings["output"])
     for key, value in sent.items():
-        if key not in allowed:
+        if key not in WEB_OPTION_KEYS:
             raise ValueError("error.not_allowed", {"option": key})
 
         if key in SECRET_SETTINGS and not value:

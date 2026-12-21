@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from spotdl.download.downloader import Downloader
 from spotdl.download.progress_handler import ClientSongDownload, ProgressHandler
@@ -30,7 +30,7 @@ from spotdl.utils.config import (
     create_settings_type,
     get_spotdl_path,
 )
-from spotdl.utils.formatter import sanitize_string
+from spotdl.utils.formatter import create_file_name, sanitize_string
 from spotdl.utils.m3u import gen_m3u_files
 from spotdl.utils.search import get_simple_songs
 
@@ -272,6 +272,8 @@ class Job:
     subfolder: bool = False
     songs: Dict[str, ClientSongDownload] = field(default_factory=dict)
     cookies: Optional[str] = None
+    # A playlist being updated: its songs in order, with the file they already have
+    playlist: Optional[List[Tuple[Song, Optional[str]]]] = None
 
     @property
     def dirname(self) -> str:
@@ -349,6 +351,8 @@ class Client:
         # title and songs, and the downloads started from the web UI
         self.results: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Job] = {}
+
+        self.checks: Dict[str, Dict[str, Any]] = {}  # playlists to update
         self.lock = threading.Lock()
         self.last_seen = time.monotonic()
 
@@ -445,6 +449,7 @@ class Client:
         settings: DownloaderOptions,
         destination: Dict[str, Any],
         cookies: Optional[str] = None,
+        playlist: Optional[List[Tuple[Song, Optional[str]]]] = None,
     ) -> Job:
         """
         Start downloading the chosen songs of the given links.
@@ -458,6 +463,8 @@ class Client:
         "browser" (the browser downloads them). `subfolder` adds a folder named
         after the playlist or album.
         - cookies: The text of a cookies.txt file for yt-dlp, sent by the client.
+        - playlist: The songs of a playlist being updated, the m3u file lists
+        them all.
 
         ### Returns
         - returns the job.
@@ -485,6 +492,7 @@ class Client:
             mode,
             subfolder=bool(destination.get("subfolder")),
             cookies=cookies or None,
+            playlist=playlist,
         )
         if mode == "folder":
             job.folder = Path(str(destination.get("path", "")))
@@ -569,7 +577,17 @@ class Client:
                     if path is not None:
                         job.songs[song.url].path = str(path)
 
-            if m3u_file:
+            if m3u_file and job.playlist is not None:
+                downloaded = {song.url: path for song, path in results if path}
+                write_m3u(
+                    job.folder / m3u_file,
+                    [
+                        (song, path or downloaded.get(song.url))
+                        for song, path in job.playlist
+                    ],
+                    job.folder,
+                )
+            elif m3u_file:
                 gen_m3u_files(
                     [
                         song
@@ -657,6 +675,29 @@ class Client:
         return new_settings
 
 
+def write_m3u(
+    file: Path, entries: List[Tuple[Song, Optional[Any]]], folder: Path
+) -> None:
+    """
+    Write an m3u file with the files of the given songs, in their order.
+    Songs without a file are left out.
+
+    ### Arguments
+    - file: The m3u file.
+    - entries: The songs with their files.
+    - folder: The folder the paths in the file are relative to.
+    """
+
+    lines = ["#EXTM3U"]
+    for song, path in entries:
+        if path:
+            extinf = "#EXTINF:{duration},{album-artist} - {title}"
+            lines.append(str(create_file_name(song, extinf, "")))
+            lines.append(os.path.relpath(path, folder))
+
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def write_temp_file(text: str) -> str:
     """
     Write text to a new temporary file that only this user can read.
@@ -694,7 +735,6 @@ def job_title(songs: List[Song]) -> str:
     if len(songs) == 1:
         return songs[0].display_name
 
-    # The page names it by its number of songs
     return ""
 
 

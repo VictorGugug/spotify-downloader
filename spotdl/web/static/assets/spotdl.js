@@ -130,6 +130,7 @@ async function loadOptions() {
 
 // Changed options are kept for the next download, secrets are not
 function saveOptions() {
+    if (document.getElementById("playlist-folder")) return; // the folder of a playlist update is not kept
     store.set("last", withoutSecrets(readOptions()));
 }
 
@@ -382,6 +383,64 @@ async function startDownload() {
         await folderStore("readwrite", (s) => s.put(pickedFolder, "last"));
     }
     window.location = "/downloads";
+}
+
+// UPDATE A PLAYLIST
+
+// The folder browser of the options goes on the page, the other places to save are hidden
+async function loadPlaylistPage() {
+    await loadOptions();
+    const folderMode = document.querySelector("input[name=mode][value=folder]");
+    folderMode.checked = true;
+    document.querySelector("[data-section-link=destination]").parentElement.remove();
+    showOptionSection("sources");
+    const box = document.getElementById("folder-box");
+    document.getElementById("playlist-folder").append(box);
+    box.hidden = false;
+    browseFolder(document.getElementById("folder-path").value);
+}
+
+async function postJSON(url, body) {
+    const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+    document.getElementById("playlist-error").textContent = response.ok ? "" : (await response.json()).detail;
+    return response.ok ? response : null;
+}
+
+async function checkPlaylist() {
+    const { settings, destination } = readOptions();
+    const button = document.getElementById("check-button");
+    const result = document.getElementById("playlist-check");
+    button.disabled = true;
+    result.innerHTML = '<span class="loading loading-spinner m-4"></span>';
+    const response = await postJSON("/client/playlist/check", {
+        path: destination.path,
+        link: document.getElementById("playlist-link").value,
+        settings,
+    });
+    result.innerHTML = response ? await response.text() : "";
+    button.disabled = false;
+}
+
+async function updatePlaylist(id) {
+    const { settings } = readOptions();
+    const request = { id, settings, delete: !!document.getElementById("delete-extra")?.checked };
+    const cookies = document.getElementById("cookies-file").files[0];
+    if (cookies) request.cookies = await cookies.text();
+    const response = await postJSON("/client/playlist/update", request);
+    if (!response) return;
+    if (await response.json()) {
+        window.location = "/downloads";
+        return;
+    }
+    // Nothing was missing, the m3u file was written right away
+    const done = document.createElement("div");
+    done.className = "alert alert-success m-2";
+    done.textContent = t("js.playlist_updated");
+    document.getElementById("playlist-check").replaceChildren(done);
 }
 
 // DELIVER FINISHED FILES
