@@ -195,6 +195,7 @@ def test_options_only_offer_safe_settings(http, client):
     assert "Folder on this computer" in local
     assert "Folder on this computer" not in remote
     assert '<option value="mp3" selected>' in remote
+    assert 'value="browser" checked' in local and 'value="browser" checked' in remote
     for flag in [
         "--yt-dlp-args",
         "--ffmpeg-args",
