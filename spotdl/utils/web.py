@@ -247,30 +247,6 @@ class Client:
         self.lock = threading.Lock()
         self.last_seen = time.monotonic()
 
-    def create_downloader(
-        self,
-        settings: DownloaderOptions,
-        songs: Dict[str, ClientSongDownload],
-        loop: asyncio.AbstractEventLoop,
-    ) -> Downloader:
-        """
-        Create a downloader.
-
-        ### Arguments
-        - settings: The download's settings, with their own output.
-        - songs: The queue the downloader reports progress to.
-        - loop: The event loop the downloader runs on.
-
-        ### Returns
-        - returns the downloader.
-        """
-
-        downloader = Downloader(settings=settings, loop=loop)
-        downloader.progress_handler = ProgressHandler(simple_tui=True, web_ui=True)
-        downloader.progress_handler.progress_tracker.songs = songs
-
-        return downloader
-
     def resolve(self, links: List[str]):
         """
         Find the songs of the given links in the background, without
@@ -430,7 +406,9 @@ class Client:
                     changes[key] = str(job.folder / name)
 
             if job.cookies:
-                cookie_file = write_temp_file(job.cookies)
+                handle, cookie_file = tempfile.mkstemp(suffix=".txt")
+                with os.fdopen(handle, "w", encoding="utf-8") as file:
+                    file.write(job.cookies)
                 changes["cookie_file"] = cookie_file
                 job.cookies = None
 
@@ -439,7 +417,9 @@ class Client:
                 job.songs[song.url] = ClientSongDownload(song, 0, "Queued")
 
             job.status = "Downloading"
-            downloader = self.create_downloader(settings, job.songs, loop)
+            downloader = Downloader(settings=settings, loop=loop)
+            downloader.progress_handler = ProgressHandler(simple_tui=True, web_ui=True)
+            downloader.progress_handler.progress_tracker.songs = job.songs
             results = downloader.download_multiple_songs(songs)
             for song, path in results:
                 if song.url in job.songs:
@@ -506,24 +486,6 @@ class Client:
             return Path(output_prefix)
 
         return Path(output_prefix).parent
-
-
-def write_temp_file(text: str) -> str:
-    """
-    Write text to a new temporary file that only this user can read.
-
-    ### Arguments
-    - text: The file's text.
-
-    ### Returns
-    - returns the file's path.
-    """
-
-    handle, path = tempfile.mkstemp(suffix=".txt")
-    with os.fdopen(handle, "w", encoding="utf-8") as file:
-        file.write(text)
-
-    return path
 
 
 def job_title(songs: List[Song]) -> str:

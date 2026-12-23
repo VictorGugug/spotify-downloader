@@ -26,6 +26,14 @@ async function replaceWith(id, url, options) {
     document.getElementById(id).outerHTML = await response.text();
 }
 
+function postJSON(url, body) {
+    return fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+}
+
 // Each poll waits for the previous one, so slow answers never pile up
 async function pollStatus() {
     const status = document.getElementById("status");
@@ -263,11 +271,7 @@ async function browseFolder(path) {
 
 // The computer's own folder window, opened by the server on the same computer
 async function pickServerFolder() {
-    const response = await fetch("/client/folders/pick", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: document.getElementById("folder-path").value }),
-    });
+    const response = await postJSON("/client/folders/pick", { path: document.getElementById("folder-path").value });
     const answer = await response.json();
     if (!response.ok) alert(answer.detail);
     else if (answer.path) browseFolder(answer.path);
@@ -275,11 +279,7 @@ async function pickServerFolder() {
 
 async function createFolder() {
     const name = document.getElementById("new-folder");
-    const response = await fetch("/client/folders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: document.getElementById("folder-path").value, name: name.value }),
-    });
+    const response = await postJSON("/client/folders", { path: document.getElementById("folder-path").value, name: name.value });
     if (response.ok) {
         name.value = "";
         browseFolder((await response.json()).path);
@@ -309,37 +309,30 @@ function folderStore(mode, action) {
     });
 }
 
-function downloadRequest() {
-    const songs = selectedSongs();
-    const { settings, destination } = readOptions();
-    return { links: [...new Set(songs.values())], urls: [...songs.keys()], settings, destination };
-}
-
 async function startDownload() {
     const button = document.getElementById("download-button");
     const error = document.getElementById("download-error");
     button.disabled = true;
     error.textContent = "";
     try {
-        await sendDownload(downloadRequest());
+        await sendDownload();
     } catch (exception) {
         error.textContent = exception.message;
         button.disabled = false;
     }
 }
 
-async function sendDownload(request) {
-    const { mode, path } = request.destination;
-    if (!request.urls.length) throw new Error(t("js.no_songs"));
+async function sendDownload() {
+    const songs = selectedSongs();
+    if (!songs.size) throw new Error(t("js.no_songs"));
+    const { settings, destination } = readOptions();
+    const { mode, path } = destination;
     if ((mode === "picker" && !pickedFolder) || (mode === "folder" && !path)) throw new Error(t("js.no_folder"));
 
+    const request = { links: [...new Set(songs.values())], urls: [...songs.keys()], settings, destination };
     const cookies = document.getElementById("cookies-file").files[0];
     if (cookies) request.cookies = await cookies.text();
-    const response = await fetch("/client/jobs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-    });
+    const response = await postJSON("/client/jobs", request);
     if (!response.ok) throw new Error((await response.json()).detail);
     const job = await response.json();
     store.set("last", withoutSecrets(request));
