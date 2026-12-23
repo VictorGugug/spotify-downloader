@@ -37,7 +37,7 @@ def post_job(http, environ=None, headers=None, **body):
     """Start a download of one song, with the given changes to the request"""
 
     return http.post(
-        "/client/jobs?client_id=test-client",
+        "/client/jobs",
         json={
             "links": [SONG_URL],
             "urls": [SONG_URL],
@@ -59,8 +59,8 @@ def test_pages(http, path):
 
 
 def test_page_sets_client_cookie(http):
-    # The API version doesn't need a client
-    assert "Set-Cookie" not in http.get("/api/version").headers
+    # Assets don't need a client
+    assert "Set-Cookie" not in http.get("/assets/spotdl.js").headers
 
     response = http.get("/")
     client_id = response.headers["Set-Cookie"].split(";")[0].split("=")[1]
@@ -75,12 +75,12 @@ def test_assets(http):
 
 
 def test_status_lists_downloads(http, client, tmp_path):
-    empty = http.get("/client/status?client_id=test-client").text
+    empty = http.get("/client/status").text
     client.jobs["job"] = web_utils.Job(
         "job", "folder", title="My mix", status="Downloading", folder=tmp_path
     )
 
-    menu = http.get("/client/status?client_id=test-client").text
+    menu = http.get("/client/status").text
 
     assert 'data-count="0"' in empty and "No downloads yet" in empty
     assert 'data-count="1"' in menu and "My mix" in menu
@@ -88,7 +88,7 @@ def test_status_lists_downloads(http, client, tmp_path):
 
 
 def test_downloads_empty(http, client):
-    response = http.get("/client/downloads?client_id=test-client")
+    response = http.get("/client/downloads")
 
     assert "No downloads are queued" in response.text
 
@@ -111,7 +111,7 @@ def test_search_links_are_resolved_not_downloaded(http, client, monkeypatch):
         type(client), "find_songs", lambda self, links: resolved.append(links)
     )
 
-    query = {"client_id": "test-client", "q": " ".join(links)}
+    query = {"q": " ".join(links)}
     assert http.get("/search", query_string=query).status_code == 200
     for _ in range(2):
         response = http.get("/client/search", query_string=query)
@@ -127,9 +127,7 @@ def test_resolved_songs_are_listed_ticked(http, client):
     link = "https://open.spotify.com/playlist/x"
     client.results[link] = {"status": "Ready", "title": "My mix", "songs": [song()]}
 
-    response = http.get(
-        "/client/search", query_string={"client_id": "test-client", "q": link}
-    )
+    response = http.get("/client/search", query_string={"q": link})
 
     assert "My mix" in response.text
     assert f'value="{SONG_URL}"' in response.text
@@ -174,7 +172,7 @@ def test_search_error_is_shown(http, monkeypatch):
 
 def test_other_websites_cant_start_downloads(http, client):
     response = http.post(
-        "/client/jobs?client_id=test-client",
+        "/client/jobs",
         json={"links": ["https://open.spotify.com/track/a"], "destination": {}},
         headers={"Sec-Fetch-Site": "cross-site"},
     )
@@ -191,8 +189,8 @@ def test_resolve_ignores_other_links(client, monkeypatch):
 
 
 def test_options_only_offer_safe_settings(http, client):
-    local = http.get("/client/options?client_id=test-client").text
-    remote = http.get("/client/options?client_id=test-client", environ_base=REMOTE).text
+    local = http.get("/client/options").text
+    remote = http.get("/client/options", environ_base=REMOTE).text
 
     assert "Folder on this computer" in local
     assert "Folder on this computer" not in remote
@@ -235,11 +233,11 @@ def test_texts_used_exist():
 
 
 def test_pages_use_the_chosen_language(http, client):
-    english = http.get("/client/options?client_id=test-client").text
+    english = http.get("/client/options").text
     http.set_cookie("lang", "es")
-    spanish = http.get("/client/options?client_id=test-client").text
+    spanish = http.get("/client/options").text
     http.set_cookie("lang", "xx")
-    unknown = http.get("/client/options?client_id=test-client").text
+    unknown = http.get("/client/options").text
 
     assert "Download options" in english and "Download options" in unknown
     assert "Opciones de descarga" in spanish
@@ -323,25 +321,10 @@ def test_rebound_or_proxied_requests_are_not_local(http, client, headers):
     assert http.get("/client/folders", headers=headers).status_code == 403
 
 
-def test_run_job_downloads_to_subfolder(client, tmp_path, monkeypatch):
+def test_run_job_downloads_to_subfolder(client, tmp_path, monkeypatch, downloaded):
     found = song()
     monkeypatch.setattr(
         web_utils, "get_simple_songs", lambda *args: [found, song("other")]
-    )
-    downloaded = []
-
-    class FakeDownloader:
-        def __init__(self, settings):
-            self.settings = settings
-
-        def download_multiple_songs(self, songs):
-            downloaded.extend(songs)
-            return [(item, tmp_path / "My mix" / "a.mp3") for item in songs]
-
-    monkeypatch.setattr(
-        type(client),
-        "create_downloader",
-        lambda self, settings, songs, loop: FakeDownloader(settings),
     )
     job = web_utils.Job("job", "folder", folder=tmp_path, subfolder=True)
 
@@ -354,6 +337,30 @@ def test_run_job_downloads_to_subfolder(client, tmp_path, monkeypatch):
     assert job.relative(job.songs[SONG_URL].path) == "a.mp3"
 
 
+@pytest.mark.parametrize("output", ["{title}", "sub/{title}"])
+def test_output_dir_comes_from_the_server(http, client, tmp_path, monkeypatch, output):
+    music_dir = tmp_path / "music"
+    app_state.web_settings["web_use_output_dir"] = True
+    app_state.downloader_settings["output"] = str(music_dir / "{artists} - {title}")
+    monkeypatch.setattr(web_utils, "get_simple_songs", lambda *args: [song()])
+    (tmp_path / "outside.mp3").write_bytes(b"secret")
+    job = client.jobs["job"] = web_utils.Job("job", "browser")
+
+    client.run_job(
+        job, [SONG_URL], {SONG_URL}, options.job_settings({"output": output})
+    )
+
+    assert job.folder == client.output_dir == music_dir
+    name = job.relative(job.songs[SONG_URL].path)
+    assert (
+        http.get("/client/jobs/job/file", query_string={"name": name}).status_code
+        == 200
+    )
+    for outside in ("../outside.mp3", str(tmp_path / "outside.mp3")):
+        response = http.get("/client/jobs/job/file", query_string={"name": outside})
+        assert response.status_code == 404
+
+
 def test_job_zip(http, client, tmp_path):
     (tmp_path / "Artist").mkdir()
     (tmp_path / "Artist" / "a.mp3").write_bytes(b"audio")
@@ -363,12 +370,12 @@ def test_job_zip(http, client, tmp_path):
     )
     client.jobs[job.id] = job
 
-    response = http.get("/client/jobs/job/zip?client_id=test-client")
+    response = http.get("/client/jobs/job/zip")
 
     assert 'filename="My mix.zip"' in response.headers["Content-Disposition"]
     with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
         assert archive.read("Artist/a.mp3") == b"audio"
-    assert http.get("/client/jobs/nope/zip?client_id=test-client").status_code == 404
+    assert http.get("/client/jobs/nope/zip").status_code == 404
 
 
 def test_folders(http, tmp_path):
@@ -418,10 +425,11 @@ def test_song_url_is_escaped(http, monkeypatch):
     assert "<img src=x>" not in response.text
 
 
-def test_query_client_id_is_not_stored_in_cookie(http):
+def test_query_client_id_is_ignored(http):
     response = http.get("/?client_id=someone-else")
 
-    assert "Set-Cookie" not in response.headers
+    assert "someone-else" not in response.headers["Set-Cookie"]
+    assert "someone-else" not in app_state.clients
 
 
 def test_slow_search_times_out(http, monkeypatch):
@@ -478,17 +486,13 @@ def test_search_songs_uses_search_results_only(monkeypatch):
     ]
 
 
-def test_version_numbers_compare_as_numbers():
-    assert routes.version_numbers("v4.10.0") > routes.version_numbers("4.9.0")
-
-
 def test_cors_uses_server_port():
     from spotdl.console.web import create_app
 
     app = create_app({"allowed_origins": None, "port": 9000}).test_client()
 
-    allowed = app.get("/api/version", headers={"Origin": "http://localhost:9000"})
-    other = app.get("/api/version", headers={"Origin": "http://localhost:8800"})
+    allowed = app.get("/client/status", headers={"Origin": "http://localhost:9000"})
+    other = app.get("/client/status", headers={"Origin": "http://localhost:8800"})
 
     assert allowed.headers["Access-Control-Allow-Origin"] == "http://localhost:9000"
     assert "Access-Control-Allow-Origin" not in other.headers
