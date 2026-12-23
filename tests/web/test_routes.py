@@ -285,6 +285,9 @@ def test_m3u_names_with_lists_are_allowed(name):
         ({"settings": {"threads": "4"}}, {}, 400),
         ({"settings": {"output": "../{title}.{output-ext}"}}, {}, 400),
         ({"settings": {"output": "C:/{title}.{output-ext}"}}, {}, 400),
+        ({"settings": {"output": "/etc/{title}.{output-ext}"}}, {}, 400),
+        ({"settings": {"output": "..\\{title}.{output-ext}"}}, {}, 400),
+        ({"settings": {"archive": "/tmp/archive.txt"}}, {}, 400),
         ({"settings": {"yt_dlp_args": "--exec calc"}}, {}, 400),
         # A playlist named ".." would move the file out of the folder
         ({"settings": {"m3u": "{list}/songs.m3u8"}}, {}, 400),
