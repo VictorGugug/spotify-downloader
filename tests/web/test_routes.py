@@ -7,6 +7,16 @@ from spotdl.utils.web import app_state
 from spotdl.web import routes
 
 
+@pytest.fixture()
+def queued(client, monkeypatch):
+    """The links the client queued, nothing is downloaded"""
+
+    links = []
+    monkeypatch.setattr(type(client), "enqueue", lambda self, new: links.extend(new))
+
+    return links
+
+
 def post_settings(http, form):
     """Post the settings form, return the settings form sent back"""
 
@@ -132,35 +142,18 @@ def test_search_error_is_shown(http, monkeypatch):
     assert "Search failed: spotify is down" in response.text
 
 
-def test_other_websites_cant_queue_songs(http, client, monkeypatch):
-    queued = []
-    monkeypatch.setattr(
-        type(client), "enqueue", lambda self, links: queued.extend(links)
-    )
+def test_other_websites_cant_queue_songs(http, queued):
     link = "https://open.spotify.com/track/a"
     other_site = {"Sec-Fetch-Site": "cross-site"}
 
-    button = http.post(
-        "/client/download",
-        data={"url": link},
-        headers=other_site,
-    )
-    page = http.get(
-        "/search",
-        query_string={"q": link},
-        headers=other_site,
-    )
+    button = http.post("/client/download", data={"url": link}, headers=other_site)
+    page = http.get("/search", query_string={"q": link}, headers=other_site)
 
     assert button.status_code == 403
     assert page.status_code == 200 and queued == []
 
 
-def test_download_button_queues_song(http, client, monkeypatch):
-    queued = []
-    monkeypatch.setattr(
-        type(client), "enqueue", lambda self, links: queued.extend(links)
-    )
-
+def test_download_button_queues_song(http, queued):
     response = http.post(
         "/client/download",
         data={"url": "https://open.spotify.com/track/a"},

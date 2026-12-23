@@ -15,7 +15,7 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional
 
 from spotdl.download.downloader import Downloader
 from spotdl.download.progress_handler import ClientSongDownload, ProgressHandler
@@ -210,10 +210,7 @@ class Client:
         # The client's queue, kept when the downloader is re-created
         self.songs: Dict[str, ClientSongDownload] = {}
 
-        # Links being resolved into songs, with their status, and the songs
-        # already queued, so the same song is never downloaded twice
         self.resolving: Dict[str, str] = {}
-        self.queued: Set[str] = set()
         self.lock = threading.Lock()
         self.last_seen = time.monotonic()
 
@@ -278,8 +275,7 @@ class Client:
                 continue
 
             with self.lock:
-                new_songs = {s.url: s for s in songs if s.url not in self.queued}
-                self.queued.update(new_songs)
+                new_songs = {s.url: s for s in songs if s.url not in self.songs}
                 for url, song in new_songs.items():
                     self.songs[url] = ClientSongDownload(song, 0, "Queued")
                 self.resolving.pop(link, None)
