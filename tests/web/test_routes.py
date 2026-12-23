@@ -10,7 +10,7 @@ from spotdl.web import routes
 def post_settings(http, form):
     """Post the settings form, return the settings form sent back"""
 
-    response = http.post("/client/settings?client_id=test-client", data=form)
+    response = http.post("/client/settings", data=form)
     assert response.status_code == 200
 
     return response.get_data(as_text=True)
@@ -25,8 +25,8 @@ def test_pages(http, path):
 
 
 def test_page_sets_client_cookie(http):
-    # The API version doesn't need a client
-    assert "Set-Cookie" not in http.get("/api/version").headers
+    # Assets don't need a client
+    assert "Set-Cookie" not in http.get("/assets/spotdl.js").headers
 
     response = http.get("/")
     client_id = response.headers["Set-Cookie"].split(";")[0].split("=")[1]
@@ -41,11 +41,11 @@ def test_assets(http):
 
 
 def test_status_counts_queue(http, client):
-    assert http.get("/client/status?client_id=test-client").text == "0"
+    assert http.get("/client/status").text == "0"
 
 
 def test_downloads_empty(http, client):
-    response = http.get("/client/downloads?client_id=test-client")
+    response = http.get("/client/downloads")
 
     assert "No downloads are queued" in response.text
 
@@ -69,9 +69,7 @@ def test_search_links_are_queued_once(http, client, monkeypatch):
     )
 
     for _ in range(2):
-        response = http.get(
-            "/search", query_string={"client_id": "test-client", "q": " ".join(links)}
-        )
+        response = http.get("/search", query_string={"q": " ".join(links)})
         assert response.status_code == 302
         assert response.headers["Location"] == "/downloads"
 
@@ -108,7 +106,7 @@ def test_resolve_error_is_shown(http, client, monkeypatch):
     monkeypatch.setattr(web_utils, "get_simple_songs", fail)
 
     client.download(["https://open.spotify.com/playlist/x"])
-    response = http.get("/client/downloads?client_id=test-client")
+    response = http.get("/client/downloads")
 
     assert "Error: could not load this link" in response.text
     assert 'data-active="false"' in response.text
@@ -143,13 +141,13 @@ def test_other_websites_cant_queue_songs(http, client, monkeypatch):
     other_site = {"Sec-Fetch-Site": "cross-site"}
 
     button = http.post(
-        "/client/download?client_id=test-client",
+        "/client/download",
         data={"url": link},
         headers=other_site,
     )
     page = http.get(
         "/search",
-        query_string={"client_id": "test-client", "q": link},
+        query_string={"q": link},
         headers=other_site,
     )
 
@@ -164,7 +162,7 @@ def test_download_button_queues_song(http, client, monkeypatch):
     )
 
     response = http.post(
-        "/client/download?client_id=test-client",
+        "/client/download",
         data={"url": "https://open.spotify.com/track/a"},
     )
 
@@ -183,7 +181,7 @@ def test_enqueue_ignores_other_links(client, monkeypatch):
 def test_get_settings_selects_format(http, client):
     client.downloader_settings["format"] = "flac"
 
-    response = http.get("/client/settings?client_id=test-client")
+    response = http.get("/client/settings")
 
     assert '<option value="flac" selected>' in response.text
 
@@ -219,10 +217,11 @@ def test_song_url_is_escaped(http, monkeypatch):
     assert "<img src=x>" not in response.text
 
 
-def test_query_client_id_is_not_stored_in_cookie(http):
+def test_query_client_id_is_ignored(http):
     response = http.get("/?client_id=someone-else")
 
-    assert "Set-Cookie" not in response.headers
+    assert "someone-else" not in response.headers["Set-Cookie"]
+    assert "someone-else" not in app_state.clients
 
 
 def test_slow_search_times_out(http, monkeypatch):
@@ -292,17 +291,13 @@ def test_search_songs_uses_search_results_only(monkeypatch):
     ]
 
 
-def test_version_numbers_compare_as_numbers():
-    assert routes.version_numbers("v4.10.0") > routes.version_numbers("4.9.0")
-
-
 def test_cors_uses_server_port():
     from spotdl.console.web import create_app
 
     app = create_app({"allowed_origins": None, "port": 9000}).test_client()
 
-    allowed = app.get("/api/version", headers={"Origin": "http://localhost:9000"})
-    other = app.get("/api/version", headers={"Origin": "http://localhost:8800"})
+    allowed = app.get("/client/status", headers={"Origin": "http://localhost:9000"})
+    other = app.get("/client/status", headers={"Origin": "http://localhost:8800"})
 
     assert allowed.headers["Access-Control-Allow-Origin"] == "http://localhost:9000"
     assert "Access-Control-Allow-Origin" not in other.headers

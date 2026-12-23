@@ -47,5 +47,9 @@ def http():
 
 
 @pytest.fixture()
-def client():
+def client(http):
+    """The client of the requests made with `http`"""
+
+    http.set_cookie("client_id", "test-client")
+
     return get_client("test-client")

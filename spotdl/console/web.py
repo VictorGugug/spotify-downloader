@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 def create_app(web_settings: WebOptions) -> Flask:
     """
-    Create the Flask app with the web UI pages and the API.
+    Create the Flask app with the web UI pages.
 
     ### Arguments
     - web_settings: Web server settings.

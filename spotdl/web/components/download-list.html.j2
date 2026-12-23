@@ -37,7 +37,7 @@
                     </span>
                     {% if download.message == "Error" %}
                     {% elif download.path %}
-                    <a class="btn btn-square btn-ghost" href="/api/download/file?file={{ download.path|urlencode }}"
+                    <a class="btn btn-square btn-ghost" href="/client/file?file={{ download.path|urlencode }}"
                         download>{{ icon("download") }}</a>
                     {% elif download.progress == 100 %}
                     {% elif download.progress == 0 %}

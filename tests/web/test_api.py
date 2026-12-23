@@ -1,21 +1,13 @@
 import pytest
 
-from spotdl._version import __version__
 from spotdl.utils import web as web_utils
 from spotdl.utils.arguments import create_parser
 from spotdl.utils.config import DOWNLOADER_OPTIONS
 from spotdl.utils.web import WEB_EDITABLE_SETTINGS, app_state
 
 
-def update_settings(http, settings):
-    return http.post("/api/settings/update?client_id=test-client", json=settings)
-
-
 def download_file(http, path):
-    return http.get(
-        "/api/download/file",
-        query_string={"file": str(path), "client_id": "test-client"},
-    )
+    return http.get("/client/file", query_string={"file": str(path)})
 
 
 def test_editable_settings_are_valid_options():
@@ -41,19 +33,19 @@ def test_editable_settings_are_valid_options():
         ("log_level", "DEBUG"),
     ],
 )
-def test_update_settings_ignores_restricted(http, client, key, value):
+def test_update_settings_ignores_restricted(client, key, value):
     original = client.downloader_settings[key]
 
-    new_settings = update_settings(http, {key: value}).get_json()
+    new_settings = client.update_settings({key: value})
 
     assert new_settings[key] == original
     assert client.downloader_settings[key] == original
 
 
-def test_update_settings_applies_allowed(http, client):
-    new_settings = update_settings(
-        http, {"format": "flac", "threads": 2, "audio_providers": ["youtube"]}
-    ).get_json()
+def test_update_settings_applies_allowed(client):
+    new_settings = client.update_settings(
+        {"format": "flac", "threads": 2, "audio_providers": ["youtube"]}
+    )
 
     assert new_settings["format"] == "flac"
     assert new_settings["threads"] == 2
@@ -62,13 +54,13 @@ def test_update_settings_applies_allowed(http, client):
     assert client.downloader.settings["format"] == "flac"
 
 
-def test_update_settings_accepts_full_settings_round_trip(http, client):
-    """The web UI posts back every setting it got from /api/settings"""
+def test_update_settings_accepts_full_settings_round_trip(client):
+    """Restricted settings that didn't change are accepted"""
 
     settings = dict(client.downloader_settings)
     settings["format"] = "opus"
 
-    new_settings = update_settings(http, settings).get_json()
+    new_settings = client.update_settings(settings)
 
     assert new_settings["format"] == "opus"
 
@@ -85,33 +77,31 @@ def test_update_settings_accepts_full_settings_round_trip(http, client):
         ("max_filename_length", -1),
     ],
 )
-def test_update_settings_rejects_invalid_values(http, client, key, value):
-    response = update_settings(http, {key: value})
+def test_update_settings_rejects_invalid_values(client, key, value):
+    original = dict(client.downloader_settings)
 
-    assert response.status_code == 400
-    assert "detail" in response.get_json()
+    with pytest.raises(ValueError, match=key):
+        client.update_settings({key: value})
 
-
-def test_get_options_only_returns_editable(http):
-    options = http.get("/api/options_model").get_json()
-
-    assert set(options) == WEB_EDITABLE_SETTINGS
+    assert client.downloader_settings == original
 
 
 @pytest.mark.parametrize("client_id", ["../../etc", "a/b", "a\\b", "", "x" * 65])
-def test_connect_rejects_invalid_client_id(http, client_id):
-    response = http.get("/api/connect", query_string={"client_id": client_id})
+def test_invalid_client_id_is_rejected(http, client_id):
+    http.set_cookie("client_id", client_id)
+
+    response = http.get("/client/status")
 
     assert response.status_code == 400
+    assert "detail" in response.get_json()
+    assert not app_state.clients
 
 
-def test_connect_creates_client(http):
-    assert http.get("/api/connect?client_id=new-client").status_code == 200
+def test_request_creates_client(http):
+    http.set_cookie("client_id", "new-client")
+
+    assert http.get("/client/status").status_code == 200
     assert "new-client" in app_state.clients
-
-
-def test_version(http):
-    assert http.get("/api/version").get_json() == __version__
 
 
 @pytest.fixture()
